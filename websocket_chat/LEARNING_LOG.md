@@ -381,6 +381,83 @@
       is published misses it, and there is no history. For delivery
       guarantees / history: Redis Streams or Kafka.
 
+## Step 5: pytest for the WebSocket
+
+    - New file websocket_chat/test_chat.py. pytest 9.1.1 and httpx were
+      already in fastapienv.
+    - The fixture replaces Redis, the same idea as override_get_db in
+      TodoApp/test/utils.py (swap the real dependency for a test one):
+        @pytest.fixture
+        def client(monkeypatch):
+            # No Redis in tests: publish goes straight to this server's tabs,
+            # and the Redis listener does nothing (like override_get_db in TodoApp)
+            async def fake_publish(message: str):
+                await main.manager.broadcast(message)
+
+            async def fake_listener():
+                pass
+
+            monkeypatch.setattr(main, "publish", fake_publish)
+            monkeypatch.setattr(main, "redis_listener", fake_listener)
+
+            with TestClient(main.app) as test_client:  # "with" runs the lifespan
+                yield test_client
+            main.manager.active_connections.clear()     # clean state for the next test
+    - monkeypatch.setattr replaces a function for one test only; pytest puts
+      the real one back after the test.
+    - It works because the route and lifespan look up publish /
+      redis_listener by name when they run -> they find the fakes.
+    - with TestClient(...) runs the lifespan (startup + shutdown); without
+      "with" it doesn't.
+    - The WebSocket test API: a real WebSocket to the app in memory, no
+      server, no network:
+        with client.websocket_connect(f"/ws?token={token}") as ws:
+            assert ws.receive_text() == "Connected to server A"
+            assert ws.receive_text() == "alice joined the chat (server A)"
+            ws.send_text("hi")
+            assert ws.receive_text() == "You wrote: hi"
+            assert ws.receive_text() == "alice says: hi (via server A)"
+    - Rejected connection:
+        with pytest.raises(WebSocketDisconnect) as exc, client.websocket_connect("/ws"):
+            pass
+        assert exc.value.code == 1008                 # WS_1008_POLICY_VIOLATION
+      In tests the code is 1008 (the one we pass to close()); a real browser
+      sees HTTP 403 and onclose 1006. Same rejection, different layer.
+    - ruff SIM117: two nested with -> one with, contexts separated by a comma.
+    - Two users in one test:
+        with client.websocket_connect(f"/ws?token={alice_token}") as alice:
+            alice.receive_text()                              # Connected to server A
+            alice.receive_text()                              # alice joined
+
+            with client.websocket_connect(f"/ws?token={bob_token}") as bob:
+                assert alice.receive_text() == "bob joined the chat (server A)"
+                bob.receive_text()                            # Connected to server A
+                bob.receive_text()                            # bob joined
+
+                bob.send_text("hi alice")
+                assert bob.receive_text() == "You wrote: hi alice"     # personal: only bob
+                assert alice.receive_text() == "bob says: hi alice (via server A)"
+
+            # bob's "with" ended -> his socket closed -> alice is told
+            assert alice.receive_text() == "bob left the chat (server A)"
+    - The 6 tests:
+        test_login_ok                     right password -> 200, token_type bearer
+        test_login_wrong_password         wrong password -> 401 + detail
+        test_ws_rejected_without_token    no token  -> WebSocketDisconnect, code 1008
+        test_ws_rejected_with_bad_token   bad token -> code 1008
+        test_ws_send_and_receive          connect, join, send hi, You wrote + says
+        test_ws_broadcast_to_other_user   bob's message reaches alice, You wrote only
+                                          to bob, bob leaves -> alice is told
+    - Ran once with the ws-redis container stopped: 6 passed -> the tests
+      don't need Redis. Redis started again after.
+    - Run:
+        cd C:\Users\scman\Documents\fastapi\websocket_chat
+        ..\fastapienv\Scripts\activate
+        pytest test_chat.py -v
+      -> 6 passed in 0.64s
+
+![pytest test_chat.py -v: 6 passed in 0.64s](screenshots/step5-pytest-6-passed.png)
+
 ## Helpful resources
 
     - FastAPI WebSockets:
@@ -393,3 +470,5 @@
         https://redis.io/docs/latest/develop/interact/pubsub/
     - redis-py asyncio:
         https://redis.readthedocs.io/en/stable/examples/asyncio_examples.html
+    - FastAPI, testing WebSockets:
+        https://fastapi.tiangolo.com/advanced/testing-websockets/
