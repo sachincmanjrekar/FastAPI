@@ -107,6 +107,86 @@
 
 ![DevTools localhost -> Headers: GET 200 OK, text/html, Server uvicorn](screenshots/step1-devtools-page-headers.png)
 
+## Step 2: Broadcast chat with a ConnectionManager
+
+    - Step 1 could only answer the client that sent the message: the server
+      had no list of connections. Step 2 keeps one.
+    - main.py:
+        class ConnectionManager:
+            # Keeps every open connection of THIS server process in memory
+            def __init__(self):
+                self.active_connections: list[WebSocket] = []
+
+            async def connect(self, websocket: WebSocket):
+                await websocket.accept()                   # complete the handshake
+                self.active_connections.append(websocket)
+
+            def disconnect(self, websocket: WebSocket):
+                self.active_connections.remove(websocket)
+
+            async def send_personal_message(self, message: str, websocket: WebSocket):
+                await websocket.send_text(message)         # only to this one client
+
+            async def broadcast(self, message: str):
+                for connection in self.active_connections:  # to every open tab
+                    await connection.send_text(message)
+
+        manager = ConnectionManager()  # One shared instance for the whole app
+    - manager is created once at module level -> every connection lands in
+      the same list.
+    - The route now takes an id in the path, like a normal path parameter
+      (FastAPI converts it to int):
+        @app.websocket("/ws/{client_id}")
+        async def websocket_endpoint(websocket: WebSocket, client_id: int):
+            await manager.connect(websocket)
+            await manager.broadcast(f"user-{client_id} joined the chat")
+            try:
+                while True:                                # connection stays open
+                    data = await websocket.receive_text()
+                    await manager.send_personal_message(f"You wrote: {data}", websocket)
+                    await manager.broadcast(f"user-{client_id} says: {data}")
+            except WebSocketDisconnect:                    # tab closed / refreshed
+                manager.disconnect(websocket)              # remove it BEFORE broadcasting
+                await manager.broadcast(f"user-{client_id} left the chat")
+    - Order on disconnect: remove first, then broadcast. Broadcasting first
+      would try to send to the closed socket -> error.
+    - The page: each tab picks a random id and connects to /ws/<id>:
+        const clientId = Math.floor(Math.random() * 1000);
+        const ws = new WebSocket(`ws://localhost:8000/ws/${clientId}`);
+    - Checked with two Python clients (A = /ws/1, B = /ws/2):
+        A connects     A <- user-1 joined the chat
+        B connects     A, B <- user-2 joined the chat
+        A sends hello  A <- You wrote: hello          (personal)
+                       A, B <- user-1 says: hello     (broadcast)
+        B closes       A <- user-2 left the chat
+    - In the browser, one tab (user-525), sent "hi". The ws row is named
+      "525" (the URL is /ws/525). Messages tab: one frame up, two down,
+      ~1 ms apart:
+        ⬆ hi                  2    sent by the tab
+        ⬇ You wrote: hi       13   send_personal_message, only to this tab
+        ⬇ user-525 says: hi   17   broadcast, to everyone
+
+![Chat, one tab: user-525 joined, You wrote: hi, user-525 says: hi; DevTools Messages](screenshots/step2-chat-one-tab-messages.png)
+
+    - Second user = the same page opened again: tab 1 at localhost:8000
+      (user-525), tab 2 at 127.0.0.1:8000 (user-749). Same server; each page
+      load opens its own WebSocket -> active_connections holds 2.
+    - Tab 2 sent "mate"; tab 2 shows "You wrote: mate" + "user-749 says: mate".
+    - DevTools still on tab 1 (row 525), two new frames it received:
+        ⬇ user-749 joined the chat   12:21:46   broadcast when tab 2 connected
+        ⬇ user-749 says: mate        12:21:55   broadcast of tab 2's message
+    - Tab 1 did NOT get "You wrote: mate": send_personal_message went only to
+      tab 2. Personal vs broadcast in one picture.
+
+![Tab 2 user-749 sent mate; DevTools on tab 1 shows user-749 joined + user-749 says: mate](screenshots/step2-chat-two-tabs-broadcast.png)
+
+    - Limit: active_connections lives in the memory of ONE server process.
+      With 3 servers behind a load balancer, a user on server 1 does not get
+      messages from a user on server 2. Fix: every server publishes incoming
+      messages to Redis Pub/Sub and subscribes to the same channel, then
+      broadcasts to its own local connections; sticky sessions at the load
+      balancer keep a client on the same server.
+
 ## Helpful resources
 
     - FastAPI WebSockets:

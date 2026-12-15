@@ -8,13 +8,18 @@ html = """
 <!DOCTYPE html>
 <html>
 <body>
-  <h2>WebSocket Echo</h2>
+  <h2>WebSocket Chat</h2>
+  <p>You are: <b id="me"></b></p>
   <input id="msg" autocomplete="off"/>
   <button onclick="sendMsg()">Send</button>
   <ul id="messages"></ul>
   <script>
-    // 1. Open ONE persistent connection (HTTP Upgrade handshake happens here)
-    const ws = new WebSocket("ws://localhost:8000/ws");
+    // Each tab gets a random id, so we can tell the tabs apart
+    const clientId = Math.floor(Math.random() * 1000);
+    document.getElementById("me").textContent = "user-" + clientId;
+
+    // 1. Open ONE persistent connection; the id goes in the URL path
+    const ws = new WebSocket(`ws://localhost:8000/ws/${clientId}`);
 
     // 2. Server can push to us any time -> this fires
     ws.onmessage = (event) => {
@@ -35,17 +40,43 @@ html = """
 """
 
 
+class ConnectionManager:
+    # Keeps every open connection of THIS server process in memory
+    def __init__(self):
+        self.active_connections: list[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()                   # complete the handshake
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket):
+        self.active_connections.remove(websocket)
+
+    async def send_personal_message(self, message: str, websocket: WebSocket):
+        await websocket.send_text(message)         # only to this one client
+
+    async def broadcast(self, message: str):
+        for connection in self.active_connections:  # to every open tab
+            await connection.send_text(message)
+
+
+manager = ConnectionManager()  # One shared instance for the whole app
+
+
 @app.get("/")
 async def get():
     return HTMLResponse(html)
 
 
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()                 # complete the handshake
+@app.websocket("/ws/{client_id}")
+async def websocket_endpoint(websocket: WebSocket, client_id: int):
+    await manager.connect(websocket)
+    await manager.broadcast(f"user-{client_id} joined the chat")
     try:
-        while True:                          # connection stays open
+        while True:                                # connection stays open
             data = await websocket.receive_text()
-            await websocket.send_text(f"Echo: {data}")
-    except WebSocketDisconnect:              # browser tab closed / refreshed
-        print("Client disconnected")
+            await manager.send_personal_message(f"You wrote: {data}", websocket)
+            await manager.broadcast(f"user-{client_id} says: {data}")
+    except WebSocketDisconnect:                    # tab closed / refreshed
+        manager.disconnect(websocket)              # remove it BEFORE broadcasting
+        await manager.broadcast(f"user-{client_id} left the chat")
