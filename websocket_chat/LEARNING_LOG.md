@@ -289,9 +289,107 @@
 
 ![Wrong password: Login failed 401; alice's Messages: alice joined, bob joined, bob left](screenshots/step3-wrong-password-401-bob-left.png)
 
+## Step 4: Two servers, Redis Pub/Sub
+
+    - Step 2/3 problem: active_connections lives in ONE server's memory.
+      With 2 servers, alice on server A never sees bob on server B. Fix:
+      every server publishes chat messages to a Redis channel and subscribes
+      to it; Redis delivers each message to every server, and each server
+      broadcasts to its own tabs.
+    - Setup:
+        Docker Desktop started (engine 29.9.2)
+        docker run -d --name ws-redis -p 6379:6379 redis:7
+        docker exec ws-redis redis-cli ping      -> PONG
+        fastapienv: pip install redis            -> redis-py 8.2.1
+    - main.py, settings from env vars:
+        import redis.asyncio as redis
+
+        SERVER_NAME = os.getenv("SERVER_NAME", "A")
+        REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+        CHANNEL = "chat"  # Every server publishes to and subscribes to this one channel
+
+        redis_client = redis.from_url(REDIS_URL, decode_responses=True)  # bytes -> str
+    - redis.asyncio = the async client, does not block the event loop.
+    - Publish instead of broadcast:
+        async def publish(message: str):
+            # Instead of broadcasting directly: send to Redis -> every server gets it
+            await redis_client.publish(CHANNEL, message)
+    - A listener runs in the background on every server, Redis -> local tabs:
+        async def redis_listener():
+            pubsub = redis_client.pubsub()
+            await pubsub.subscribe(CHANNEL)
+            async for message in pubsub.listen():
+                if message["type"] == "message":         # skip the "subscribe" confirmation
+                    await manager.broadcast(message["data"])
+    - lifespan starts and stops it (the modern @app.on_event("startup")):
+        @asynccontextmanager
+        async def lifespan(_app: FastAPI):  # FastAPI passes the app; not needed here
+            task = asyncio.create_task(redis_listener())  # start: subscribe to Redis
+            yield                                          # the app runs here
+            task.cancel()                                  # stop: end the listener
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            await redis_client.aclose()
+
+        app = FastAPI(lifespan=lifespan)
+      asyncio.create_task = the listener runs next to the request handling,
+      on the same event loop. (_app: Pylance flagged "app is not accessed".)
+    - broadcast made safe, because the listener calls it now:
+        async def broadcast(self, message: str):
+            for connection in list(self.active_connections):  # a copy; the list can change while we await
+                try:
+                    await connection.send_text(message)
+                except Exception:  # A dead socket must not stop the others
+                    self.disconnect(connection)
+      Without the try, one dead socket would crash the listener -> no more
+      chat on that server.
+    - The route: personal messages still go directly; chat goes to Redis:
+        await manager.connect(websocket)
+        await manager.send_personal_message(f"Connected to server {SERVER_NAME}", websocket)
+        await publish(f"{username} joined the chat (server {SERVER_NAME})")
+        ...
+            await manager.send_personal_message(f"You wrote: {data}", websocket)
+            await publish(f"{username} says: {data} (via server {SERVER_NAME})")
+        except WebSocketDisconnect:
+            manager.disconnect(websocket)              # remove it BEFORE publishing
+            await publish(f"{username} left the chat (server {SERVER_NAME})")
+    - Run two servers, two terminals:
+        $env:SERVER_NAME="A"; uvicorn main:app --port 8000 --reload
+        $env:SERVER_NAME="B"; uvicorn main:app --port 8001 --reload
+    - Login is still required (Step 3): no token -> no WebSocket.
+    - Both servers have the same SECRET_KEY, so a token from server A is
+      valid on server B: JWT is stateless, no shared session store needed.
+    - Checked with two test servers (A on 8765, B on 8766), alice on A, bob on B:
+        bob (B) sends "hi alice"   alice@A <- bob says: hi alice (via server B)
+        alice (A) sends "hi bob"   bob@B   <- alice says: hi bob (via server A)
+        bob closes                 alice@A <- bob left the chat (server B)
+        redis-cli pubsub numsub chat -> 3 (the two test servers + uvicorn on 8000)
+    - In the browser, alice on localhost:8000 (server A), bob on
+      127.0.0.1:8001 (server B). Alice's Messages:
+        ⬇ alice joined the chat (server A)        13:02:19
+        ⬇ bob joined the chat (server B)          13:02:31   from the other server
+        ⬆ hi                                      13:02:45.158
+        ⬇ You wrote: hi                           .159       personal, direct
+        ⬇ alice says: hi (via server A)           .160       A -> Redis -> A, ~2 ms
+        ⬇ bob says: how are you (via server B)    13:03:10   B -> Redis -> A
+      The red "login" in the list = a failed login attempt before the
+      successful one.
+
+![alice on server A gets bob's join and message from server B through Redis](screenshots/step4-two-servers-redis-alice-on-A.png)
+
+    - Redis Pub/Sub is fire-and-forget: a server that is down when a message
+      is published misses it, and there is no history. For delivery
+      guarantees / history: Redis Streams or Kafka.
+
 ## Helpful resources
 
     - FastAPI WebSockets:
         https://fastapi.tiangolo.com/advanced/websockets/
     - MDN, WebSocket API (browser side):
         https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API
+    - FastAPI lifespan events:
+        https://fastapi.tiangolo.com/advanced/events/
+    - Redis Pub/Sub:
+        https://redis.io/docs/latest/develop/interact/pubsub/
+    - redis-py asyncio:
+        https://redis.readthedocs.io/en/stable/examples/asyncio_examples.html
