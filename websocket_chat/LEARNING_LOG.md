@@ -187,6 +187,108 @@
       broadcasts to its own local connections; sticky sessions at the load
       balancer keep a client on the same server.
 
+## Step 3: JWT auth on the WebSocket
+
+    - Step 2 problem: anyone could open /ws/525 and claim to be user 525.
+      Now the user logs in over HTTP, gets a JWT, and the WebSocket only
+      accepts a valid token. Same JWT pattern as TodoApp/routers/auth.py
+      (python-jose, HS256, username in "sub").
+    - main.py, the token part:
+        from datetime import UTC, datetime, timedelta
+        from jose import JWTError, jwt
+
+        SECRET_KEY = "websocket-demo-secret"  # Demo only; a real app reads it from an env var
+        ALGORITHM = "HS256"
+        TOKEN_MINUTES = 30
+
+        USERS = {"alice": "alice123", "bob": "bob123"}  # Demo; a real app: DB + bcrypt (like TodoApp)
+
+        def create_access_token(username: str) -> str:
+            expires = datetime.now(UTC) + timedelta(minutes=TOKEN_MINUTES)
+            return jwt.encode({"sub": username, "exp": expires}, SECRET_KEY, algorithm=ALGORITHM)
+
+        def get_username_from_token(token: str | None) -> str | None:
+            if not token:
+                return None
+            try:
+                payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])  # Checks signature AND exp
+            except JWTError:
+                return None
+            return payload.get("sub")
+    - jwt.decode checks the signature (forged?) and exp (expired?); either
+      failing -> JWTError -> None.
+    - ruff (UP017) asked for datetime.UTC instead of timezone.utc (same
+      thing, Python 3.11+).
+    - Login is a normal HTTP POST:
+        class LoginRequest(BaseModel):
+            username: str
+            password: str
+
+        @app.post("/login")
+        async def login(body: LoginRequest):
+            if USERS.get(body.username) != body.password:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Wrong username or password")
+            return {"access_token": create_access_token(body.username), "token_type": "bearer"}
+    - The WebSocket route takes the token as a query parameter and checks it
+      BEFORE accept():
+        @app.websocket("/ws")
+        async def websocket_endpoint(websocket: WebSocket, token: str | None = None):
+            username = get_username_from_token(token)     # token comes from ?token=...
+            if username is None:
+                # Reject BEFORE accept(): the handshake fails, no connection is opened
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+
+            await manager.connect(websocket)
+            await manager.broadcast(f"{username} joined the chat")
+            ...                                           # same loop as Step 2, with username
+    - Why the token is in the URL and not an Authorization header: the
+      browser's new WebSocket() API can't set headers.
+    - close() before accept() -> the client gets HTTP 403 instead of 101; no
+      connection is ever opened. In the browser, onclose shows code 1006
+      (closed abnormally: it never opened).
+    - The username now comes from the signed token's "sub", not from the
+      URL -> can't be faked.
+    - The page: Login does fetch("/login") -> gets access_token -> opens
+        new WebSocket(`ws://${location.host}/ws?token=${token}`)
+      "Connect with a bad token" opens /ws?token=bad-token.
+    - Checked with curl + two Python clients:
+        POST /login alice/nope       -> 401 {"detail":"Wrong username or password"}
+        POST /login alice/alice123   -> 200 {"access_token":"eyJhbGciOi...","token_type":"bearer"}
+        WebSocket /ws (no token)     -> rejected, HTTP 403
+        WebSocket /ws?token=bad      -> rejected, HTTP 403
+        alice + bob, real tokens     -> accepted; "bob says: hi alice" reaches alice;
+                                        bob closes -> alice <- "bob left the chat"
+    - Server log shows the token in plain text:
+        "WebSocket /ws?token=eyJhbGciOiJIUzI1NiIs..." [accepted]
+      Query strings get logged by servers, proxies and load balancers. That
+      is the trade-off of a token in the URL. Ways around it: short-lived
+      tokens or a one-time ticket, token in the first message after
+      accept(), a cookie (sent with the handshake), and always wss:// in
+      production.
+    - In the browser, bad token: "Closed, code 1006"; DevTools on
+      ws?token=bad-token -> "Error during WebSocket handshake: Unexpected
+      response code: 403".
+
+![Bad token: Closed, code 1006; DevTools: handshake error 403](screenshots/step3-bad-token-403.png)
+
+    - Login as alice -> "Connected", "alice joined the chat". The request list
+      shows the order: localhost (page) -> login (fetch POST) ->
+      ws?token=eyJhbGciOi... (the JWT is visible in the URL).
+
+![alice logged in: Connected, alice joined; requests localhost, login, ws?token=bad-token, ws?token=eyJ...](screenshots/step3-alice-login-connected.png)
+
+    - Tab 2 (127.0.0.1:8000) as bob -> "Connected", "bob joined the chat".
+
+![bob logged in on tab 2: Connected, bob joined the chat](screenshots/step3-bob-connected.png)
+
+    - Tab 2, wrong password -> "Login failed: 401" (a failed login opens no
+      WebSocket). Alice's Messages: bob joined the chat 12:29:53, bob left
+      the chat 12:30:29 (bob's WebSocket closed, e.g. a tab reload ->
+      WebSocketDisconnect -> broadcast).
+
+![Wrong password: Login failed 401; alice's Messages: alice joined, bob joined, bob left](screenshots/step3-wrong-password-401-bob-left.png)
+
 ## Helpful resources
 
     - FastAPI WebSockets:

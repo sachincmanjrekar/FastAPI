@@ -1,7 +1,41 @@
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from datetime import UTC, datetime, timedelta
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import HTMLResponse
+from jose import JWTError, jwt
+from pydantic import BaseModel
 
 app = FastAPI()
+
+# JWT settings, the same pattern as TodoApp/routers/auth.py
+SECRET_KEY = "websocket-demo-secret"  # Demo only; a real app reads it from an env var
+ALGORITHM = "HS256"
+TOKEN_MINUTES = 30
+
+# Demo users; a real app keeps them in the DB with bcrypt hashes (like TodoApp)
+USERS = {"alice": "alice123", "bob": "bob123"}
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def create_access_token(username: str) -> str:
+    expires = datetime.now(UTC) + timedelta(minutes=TOKEN_MINUTES)
+    return jwt.encode({"sub": username, "exp": expires}, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def get_username_from_token(token: str | None) -> str | None:
+    # Returns the username, or None if the token is missing, invalid or expired
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])  # Checks signature AND exp
+    except JWTError:
+        return None
+    return payload.get("sub")
+
 
 # A tiny browser client so we can test without any extra tools.
 html = """
@@ -9,26 +43,54 @@ html = """
 <html>
 <body>
   <h2>WebSocket Chat</h2>
-  <p>You are: <b id="me"></b></p>
+  <div id="login">
+    <input id="username" placeholder="username"/>
+    <input id="password" type="password" placeholder="password"/>
+    <button onclick="login()">Login</button>
+    <button onclick="connect('bad-token')">Connect with a bad token</button>
+  </div>
+  <p id="status"></p>
   <input id="msg" autocomplete="off"/>
   <button onclick="sendMsg()">Send</button>
   <ul id="messages"></ul>
   <script>
-    // Each tab gets a random id, so we can tell the tabs apart
-    const clientId = Math.floor(Math.random() * 1000);
-    document.getElementById("me").textContent = "user-" + clientId;
+    let ws = null;
 
-    // 1. Open ONE persistent connection; the id goes in the URL path
-    const ws = new WebSocket(`ws://localhost:8000/ws/${clientId}`);
+    // 1. Normal HTTP POST: username + password -> JWT
+    async function login() {
+      const response = await fetch("/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          username: document.getElementById("username").value,
+          password: document.getElementById("password").value,
+        }),
+      });
+      if (!response.ok) {
+        document.getElementById("status").textContent = "Login failed: " + response.status;
+        return;
+      }
+      const data = await response.json();
+      connect(data.access_token);
+    }
 
-    // 2. Server can push to us any time -> this fires
-    ws.onmessage = (event) => {
-      const li = document.createElement("li");
-      li.textContent = event.data;
-      document.getElementById("messages").appendChild(li);
-    };
+    // 2. Open the WebSocket with the token in the query string
+    //    (browsers can't set an Authorization header on a WebSocket)
+    function connect(token) {
+      ws = new WebSocket(`ws://${location.host}/ws?token=${token}`);
+      ws.onopen = () => {
+        document.getElementById("status").textContent = "Connected";
+      };
+      ws.onclose = (event) => {
+        document.getElementById("status").textContent = "Closed, code " + event.code;
+      };
+      ws.onmessage = (event) => {
+        const li = document.createElement("li");
+        li.textContent = event.data;
+        document.getElementById("messages").appendChild(li);
+      };
+    }
 
-    // 3. Client sends over the same open connection (no new HTTP request)
     function sendMsg() {
       const input = document.getElementById("msg");
       ws.send(input.value);
@@ -68,15 +130,28 @@ async def get():
     return HTMLResponse(html)
 
 
-@app.websocket("/ws/{client_id}")
-async def websocket_endpoint(websocket: WebSocket, client_id: int):
+@app.post("/login")
+async def login(body: LoginRequest):
+    if USERS.get(body.username) != body.password:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Wrong username or password")
+    return {"access_token": create_access_token(body.username), "token_type": "bearer"}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket, token: str | None = None):
+    username = get_username_from_token(token)     # token comes from ?token=...
+    if username is None:
+        # Reject BEFORE accept(): the handshake fails, no connection is opened
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await manager.connect(websocket)
-    await manager.broadcast(f"user-{client_id} joined the chat")
+    await manager.broadcast(f"{username} joined the chat")
     try:
         while True:                                # connection stays open
             data = await websocket.receive_text()
             await manager.send_personal_message(f"You wrote: {data}", websocket)
-            await manager.broadcast(f"user-{client_id} says: {data}")
+            await manager.broadcast(f"{username} says: {data}")
     except WebSocketDisconnect:                    # tab closed / refreshed
         manager.disconnect(websocket)              # remove it BEFORE broadcasting
-        await manager.broadcast(f"user-{client_id} left the chat")
+        await manager.broadcast(f"{username} left the chat")
