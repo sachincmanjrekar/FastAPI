@@ -1,0 +1,474 @@
+## Project: WebSocket Chat (FastAPI)
+
+    - Interview prep: the JD asks for "WebSockets and real-time backend
+      integrations". A standalone FastAPI app in its own folder; TodoApp is
+      not touched.
+    - New branch from main in the FastAPI repo:
+        cd C:\Users\scman\Documents\fastapi
+        git checkout -b websocket-chat main
+    - Folder layout:
+        fastapi/
+        ├── TodoApp/           <- untouched
+        └── websocket_chat/    <- this project
+            └── main.py
+    - Why FastAPI and not Django: FastAPI runs on ASGI and supports
+      WebSockets out of the box (@app.websocket). Django needs Django
+      Channels (channels + daphne, ASGI, consumers, routing, Redis channel
+      layer).
+
+## Venv and VS Code interpreter
+
+    - The repo's venv fastapienv already has fastapi, uvicorn and websockets
+      (fastapinv and fastenv are empty venvs).
+    - Uvicorn needs the websockets package to accept WebSocket connections;
+      without it the /ws connection fails.
+    - Red underline under "from fastapi import ..." = VS Code was using
+      anaconda3, which has no fastapi. Fix:
+        Ctrl+Shift+P -> Python: Select Interpreter -> Enter interpreter path...
+        C:\Users\scman\Documents\fastapi\fastapienv\Scripts\python.exe
+    - Run:
+        cd C:\Users\scman\Documents\fastapi
+        fastapienv\Scripts\activate
+        cd websocket_chat
+        uvicorn main:app --reload
+
+## Step 1: Echo WebSocket
+
+    - main.py, the server side:
+        from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+        from fastapi.responses import HTMLResponse
+
+        app = FastAPI()
+
+        @app.websocket("/ws")
+        async def websocket_endpoint(websocket: WebSocket):
+            await websocket.accept()                 # complete the handshake
+            try:
+                while True:                          # connection stays open
+                    data = await websocket.receive_text()
+                    await websocket.send_text(f"Echo: {data}")
+            except WebSocketDisconnect:              # browser tab closed / refreshed
+                print("Client disconnected")
+    - @app.websocket("/ws") = a WebSocket route, like @app.get for HTTP.
+      WebSocket is the connection object (like Request for HTTP).
+    - accept() = the handshake. The browser sends GET /ws with the header
+      Upgrade: websocket; the server answers 101 Switching Protocols. From
+      then on it is not HTTP anymore: one open, full-duplex (both sides can
+      send any time) TCP connection.
+    - while True: unlike a REST endpoint, the function does not return after
+      one reply. It lives as long as the connection.
+    - await receive_text() does not block the server: while this client is
+      silent, the event loop serves other clients. This is why async matters
+      for real-time.
+    - WebSocketDisconnect is raised when the client goes away (tab closed or
+      refreshed).
+    - The browser client (the html string, served by GET /):
+        const ws = new WebSocket("ws://localhost:8000/ws");  // open ONE connection
+        ws.onmessage = (event) => { ... };                    // server pushed something
+        ws.send(input.value);                                 // send on the same connection
+      ws:// = plain WebSocket, wss:// = over TLS (like http / https).
+    - GET / returns the page:
+        @app.get("/")
+        async def get():
+            return HTMLResponse(html)
+    - HTTP vs WebSocket:
+        HTTP       request -> response, then done; only the client starts
+        WebSocket  one connection stays open; the server can push any time
+    - Checked with a Python client:
+        send "hello"  -> "Echo: hello"
+        server log:   "WebSocket /ws" [accepted], connection open
+    - In the browser (F12 -> Network), two requests:
+        localhost   200  document    normal HTTP GET for the page, done in 314 ms
+        ws          101  websocket   the handshake; Time = "Pending"
+    - "Pending" = the connection is still open. An HTTP request finishes and
+      gets a time; a WebSocket stays open until the tab closes.
+    - Initiator (index):11 = opened by line 11 of the page, the
+      new WebSocket("ws://localhost:8000/ws") line.
+
+![DevTools Network: localhost 200, ws 101 websocket Pending](screenshots/step1-devtools-ws-101.png)
+
+    - Sent "hi" -> the page shows "Echo: hi". Click the ws row -> Messages
+      tab, the frames on the open connection:
+        ⬆ hi         Length 2   client -> server (green)
+        ⬇ Echo: hi   Length 8   server -> client
+    - Two messages, no new rows in the request list: both went over the same
+      ws connection, no new HTTP request.
+
+![DevTools ws -> Messages: hi up, Echo: hi down](screenshots/step1-devtools-ws-messages.png)
+
+    - The localhost row -> Headers, the page itself is plain HTTP:
+        Request Method   GET
+        Status Code      200 OK
+        Content-Type     text/html; charset=utf-8   (HTMLResponse)
+        Content-Length   787                        (the html string)
+        Server           uvicorn
+    - The page is served once over HTTP; after that, all messages go over the
+      WebSocket.
+
+![DevTools localhost -> Headers: GET 200 OK, text/html, Server uvicorn](screenshots/step1-devtools-page-headers.png)
+
+## Step 2: Broadcast chat with a ConnectionManager
+
+    - Step 1 could only answer the client that sent the message: the server
+      had no list of connections. Step 2 keeps one.
+    - main.py:
+        class ConnectionManager:
+            # Keeps every open connection of THIS server process in memory
+            def __init__(self):
+                self.active_connections: list[WebSocket] = []
+
+            async def connect(self, websocket: WebSocket):
+                await websocket.accept()                   # complete the handshake
+                self.active_connections.append(websocket)
+
+            def disconnect(self, websocket: WebSocket):
+                self.active_connections.remove(websocket)
+
+            async def send_personal_message(self, message: str, websocket: WebSocket):
+                await websocket.send_text(message)         # only to this one client
+
+            async def broadcast(self, message: str):
+                for connection in self.active_connections:  # to every open tab
+                    await connection.send_text(message)
+
+        manager = ConnectionManager()  # One shared instance for the whole app
+    - manager is created once at module level -> every connection lands in
+      the same list.
+    - The route now takes an id in the path, like a normal path parameter
+      (FastAPI converts it to int):
+        @app.websocket("/ws/{client_id}")
+        async def websocket_endpoint(websocket: WebSocket, client_id: int):
+            await manager.connect(websocket)
+            await manager.broadcast(f"user-{client_id} joined the chat")
+            try:
+                while True:                                # connection stays open
+                    data = await websocket.receive_text()
+                    await manager.send_personal_message(f"You wrote: {data}", websocket)
+                    await manager.broadcast(f"user-{client_id} says: {data}")
+            except WebSocketDisconnect:                    # tab closed / refreshed
+                manager.disconnect(websocket)              # remove it BEFORE broadcasting
+                await manager.broadcast(f"user-{client_id} left the chat")
+    - Order on disconnect: remove first, then broadcast. Broadcasting first
+      would try to send to the closed socket -> error.
+    - The page: each tab picks a random id and connects to /ws/<id>:
+        const clientId = Math.floor(Math.random() * 1000);
+        const ws = new WebSocket(`ws://localhost:8000/ws/${clientId}`);
+    - Checked with two Python clients (A = /ws/1, B = /ws/2):
+        A connects     A <- user-1 joined the chat
+        B connects     A, B <- user-2 joined the chat
+        A sends hello  A <- You wrote: hello          (personal)
+                       A, B <- user-1 says: hello     (broadcast)
+        B closes       A <- user-2 left the chat
+    - In the browser, one tab (user-525), sent "hi". The ws row is named
+      "525" (the URL is /ws/525). Messages tab: one frame up, two down,
+      ~1 ms apart:
+        ⬆ hi                  2    sent by the tab
+        ⬇ You wrote: hi       13   send_personal_message, only to this tab
+        ⬇ user-525 says: hi   17   broadcast, to everyone
+
+![Chat, one tab: user-525 joined, You wrote: hi, user-525 says: hi; DevTools Messages](screenshots/step2-chat-one-tab-messages.png)
+
+    - Second user = the same page opened again: tab 1 at localhost:8000
+      (user-525), tab 2 at 127.0.0.1:8000 (user-749). Same server; each page
+      load opens its own WebSocket -> active_connections holds 2.
+    - Tab 2 sent "mate"; tab 2 shows "You wrote: mate" + "user-749 says: mate".
+    - DevTools still on tab 1 (row 525), two new frames it received:
+        ⬇ user-749 joined the chat   12:21:46   broadcast when tab 2 connected
+        ⬇ user-749 says: mate        12:21:55   broadcast of tab 2's message
+    - Tab 1 did NOT get "You wrote: mate": send_personal_message went only to
+      tab 2. Personal vs broadcast in one picture.
+
+![Tab 2 user-749 sent mate; DevTools on tab 1 shows user-749 joined + user-749 says: mate](screenshots/step2-chat-two-tabs-broadcast.png)
+
+    - Limit: active_connections lives in the memory of ONE server process.
+      With 3 servers behind a load balancer, a user on server 1 does not get
+      messages from a user on server 2. Fix: every server publishes incoming
+      messages to Redis Pub/Sub and subscribes to the same channel, then
+      broadcasts to its own local connections; sticky sessions at the load
+      balancer keep a client on the same server.
+
+## Step 3: JWT auth on the WebSocket
+
+    - Step 2 problem: anyone could open /ws/525 and claim to be user 525.
+      Now the user logs in over HTTP, gets a JWT, and the WebSocket only
+      accepts a valid token. Same JWT pattern as TodoApp/routers/auth.py
+      (python-jose, HS256, username in "sub").
+    - main.py, the token part:
+        from datetime import UTC, datetime, timedelta
+        from jose import JWTError, jwt
+
+        SECRET_KEY = "websocket-demo-secret"  # Demo only; a real app reads it from an env var
+        ALGORITHM = "HS256"
+        TOKEN_MINUTES = 30
+
+        USERS = {"alice": "alice123", "bob": "bob123"}  # Demo; a real app: DB + bcrypt (like TodoApp)
+
+        def create_access_token(username: str) -> str:
+            expires = datetime.now(UTC) + timedelta(minutes=TOKEN_MINUTES)
+            return jwt.encode({"sub": username, "exp": expires}, SECRET_KEY, algorithm=ALGORITHM)
+
+        def get_username_from_token(token: str | None) -> str | None:
+            if not token:
+                return None
+            try:
+                payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])  # Checks signature AND exp
+            except JWTError:
+                return None
+            return payload.get("sub")
+    - jwt.decode checks the signature (forged?) and exp (expired?); either
+      failing -> JWTError -> None.
+    - ruff (UP017) asked for datetime.UTC instead of timezone.utc (same
+      thing, Python 3.11+).
+    - Login is a normal HTTP POST:
+        class LoginRequest(BaseModel):
+            username: str
+            password: str
+
+        @app.post("/login")
+        async def login(body: LoginRequest):
+            if USERS.get(body.username) != body.password:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Wrong username or password")
+            return {"access_token": create_access_token(body.username), "token_type": "bearer"}
+    - The WebSocket route takes the token as a query parameter and checks it
+      BEFORE accept():
+        @app.websocket("/ws")
+        async def websocket_endpoint(websocket: WebSocket, token: str | None = None):
+            username = get_username_from_token(token)     # token comes from ?token=...
+            if username is None:
+                # Reject BEFORE accept(): the handshake fails, no connection is opened
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+
+            await manager.connect(websocket)
+            await manager.broadcast(f"{username} joined the chat")
+            ...                                           # same loop as Step 2, with username
+    - Why the token is in the URL and not an Authorization header: the
+      browser's new WebSocket() API can't set headers.
+    - close() before accept() -> the client gets HTTP 403 instead of 101; no
+      connection is ever opened. In the browser, onclose shows code 1006
+      (closed abnormally: it never opened).
+    - The username now comes from the signed token's "sub", not from the
+      URL -> can't be faked.
+    - The page: Login does fetch("/login") -> gets access_token -> opens
+        new WebSocket(`ws://${location.host}/ws?token=${token}`)
+      "Connect with a bad token" opens /ws?token=bad-token.
+    - Checked with curl + two Python clients:
+        POST /login alice/nope       -> 401 {"detail":"Wrong username or password"}
+        POST /login alice/alice123   -> 200 {"access_token":"eyJhbGciOi...","token_type":"bearer"}
+        WebSocket /ws (no token)     -> rejected, HTTP 403
+        WebSocket /ws?token=bad      -> rejected, HTTP 403
+        alice + bob, real tokens     -> accepted; "bob says: hi alice" reaches alice;
+                                        bob closes -> alice <- "bob left the chat"
+    - Server log shows the token in plain text:
+        "WebSocket /ws?token=eyJhbGciOiJIUzI1NiIs..." [accepted]
+      Query strings get logged by servers, proxies and load balancers. That
+      is the trade-off of a token in the URL. Ways around it: short-lived
+      tokens or a one-time ticket, token in the first message after
+      accept(), a cookie (sent with the handshake), and always wss:// in
+      production.
+    - In the browser, bad token: "Closed, code 1006"; DevTools on
+      ws?token=bad-token -> "Error during WebSocket handshake: Unexpected
+      response code: 403".
+
+![Bad token: Closed, code 1006; DevTools: handshake error 403](screenshots/step3-bad-token-403.png)
+
+    - Login as alice -> "Connected", "alice joined the chat". The request list
+      shows the order: localhost (page) -> login (fetch POST) ->
+      ws?token=eyJhbGciOi... (the JWT is visible in the URL).
+
+![alice logged in: Connected, alice joined; requests localhost, login, ws?token=bad-token, ws?token=eyJ...](screenshots/step3-alice-login-connected.png)
+
+    - Tab 2 (127.0.0.1:8000) as bob -> "Connected", "bob joined the chat".
+
+![bob logged in on tab 2: Connected, bob joined the chat](screenshots/step3-bob-connected.png)
+
+    - Tab 2, wrong password -> "Login failed: 401" (a failed login opens no
+      WebSocket). Alice's Messages: bob joined the chat 12:29:53, bob left
+      the chat 12:30:29 (bob's WebSocket closed, e.g. a tab reload ->
+      WebSocketDisconnect -> broadcast).
+
+![Wrong password: Login failed 401; alice's Messages: alice joined, bob joined, bob left](screenshots/step3-wrong-password-401-bob-left.png)
+
+## Step 4: Two servers, Redis Pub/Sub
+
+    - Step 2/3 problem: active_connections lives in ONE server's memory.
+      With 2 servers, alice on server A never sees bob on server B. Fix:
+      every server publishes chat messages to a Redis channel and subscribes
+      to it; Redis delivers each message to every server, and each server
+      broadcasts to its own tabs.
+    - Setup:
+        Docker Desktop started (engine 29.9.2)
+        docker run -d --name ws-redis -p 6379:6379 redis:7
+        docker exec ws-redis redis-cli ping      -> PONG
+        fastapienv: pip install redis            -> redis-py 8.2.1
+    - main.py, settings from env vars:
+        import redis.asyncio as redis
+
+        SERVER_NAME = os.getenv("SERVER_NAME", "A")
+        REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+        CHANNEL = "chat"  # Every server publishes to and subscribes to this one channel
+
+        redis_client = redis.from_url(REDIS_URL, decode_responses=True)  # bytes -> str
+    - redis.asyncio = the async client, does not block the event loop.
+    - Publish instead of broadcast:
+        async def publish(message: str):
+            # Instead of broadcasting directly: send to Redis -> every server gets it
+            await redis_client.publish(CHANNEL, message)
+    - A listener runs in the background on every server, Redis -> local tabs:
+        async def redis_listener():
+            pubsub = redis_client.pubsub()
+            await pubsub.subscribe(CHANNEL)
+            async for message in pubsub.listen():
+                if message["type"] == "message":         # skip the "subscribe" confirmation
+                    await manager.broadcast(message["data"])
+    - lifespan starts and stops it (the modern @app.on_event("startup")):
+        @asynccontextmanager
+        async def lifespan(_app: FastAPI):  # FastAPI passes the app; not needed here
+            task = asyncio.create_task(redis_listener())  # start: subscribe to Redis
+            yield                                          # the app runs here
+            task.cancel()                                  # stop: end the listener
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            await redis_client.aclose()
+
+        app = FastAPI(lifespan=lifespan)
+      asyncio.create_task = the listener runs next to the request handling,
+      on the same event loop. (_app: Pylance flagged "app is not accessed".)
+    - broadcast made safe, because the listener calls it now:
+        async def broadcast(self, message: str):
+            for connection in list(self.active_connections):  # a copy; the list can change while we await
+                try:
+                    await connection.send_text(message)
+                except Exception:  # A dead socket must not stop the others
+                    self.disconnect(connection)
+      Without the try, one dead socket would crash the listener -> no more
+      chat on that server.
+    - The route: personal messages still go directly; chat goes to Redis:
+        await manager.connect(websocket)
+        await manager.send_personal_message(f"Connected to server {SERVER_NAME}", websocket)
+        await publish(f"{username} joined the chat (server {SERVER_NAME})")
+        ...
+            await manager.send_personal_message(f"You wrote: {data}", websocket)
+            await publish(f"{username} says: {data} (via server {SERVER_NAME})")
+        except WebSocketDisconnect:
+            manager.disconnect(websocket)              # remove it BEFORE publishing
+            await publish(f"{username} left the chat (server {SERVER_NAME})")
+    - Run two servers, two terminals:
+        $env:SERVER_NAME="A"; uvicorn main:app --port 8000 --reload
+        $env:SERVER_NAME="B"; uvicorn main:app --port 8001 --reload
+    - Login is still required (Step 3): no token -> no WebSocket.
+    - Both servers have the same SECRET_KEY, so a token from server A is
+      valid on server B: JWT is stateless, no shared session store needed.
+    - Checked with two test servers (A on 8765, B on 8766), alice on A, bob on B:
+        bob (B) sends "hi alice"   alice@A <- bob says: hi alice (via server B)
+        alice (A) sends "hi bob"   bob@B   <- alice says: hi bob (via server A)
+        bob closes                 alice@A <- bob left the chat (server B)
+        redis-cli pubsub numsub chat -> 3 (the two test servers + uvicorn on 8000)
+    - In the browser, alice on localhost:8000 (server A), bob on
+      127.0.0.1:8001 (server B). Alice's Messages:
+        ⬇ alice joined the chat (server A)        13:02:19
+        ⬇ bob joined the chat (server B)          13:02:31   from the other server
+        ⬆ hi                                      13:02:45.158
+        ⬇ You wrote: hi                           .159       personal, direct
+        ⬇ alice says: hi (via server A)           .160       A -> Redis -> A, ~2 ms
+        ⬇ bob says: how are you (via server B)    13:03:10   B -> Redis -> A
+      The red "login" in the list = a failed login attempt before the
+      successful one.
+
+![alice on server A gets bob's join and message from server B through Redis](screenshots/step4-two-servers-redis-alice-on-A.png)
+
+    - Redis Pub/Sub is fire-and-forget: a server that is down when a message
+      is published misses it, and there is no history. For delivery
+      guarantees / history: Redis Streams or Kafka.
+
+## Step 5: pytest for the WebSocket
+
+    - New file websocket_chat/test_chat.py. pytest 9.1.1 and httpx were
+      already in fastapienv.
+    - The fixture replaces Redis, the same idea as override_get_db in
+      TodoApp/test/utils.py (swap the real dependency for a test one):
+        @pytest.fixture
+        def client(monkeypatch):
+            # No Redis in tests: publish goes straight to this server's tabs,
+            # and the Redis listener does nothing (like override_get_db in TodoApp)
+            async def fake_publish(message: str):
+                await main.manager.broadcast(message)
+
+            async def fake_listener():
+                pass
+
+            monkeypatch.setattr(main, "publish", fake_publish)
+            monkeypatch.setattr(main, "redis_listener", fake_listener)
+
+            with TestClient(main.app) as test_client:  # "with" runs the lifespan
+                yield test_client
+            main.manager.active_connections.clear()     # clean state for the next test
+    - monkeypatch.setattr replaces a function for one test only; pytest puts
+      the real one back after the test.
+    - It works because the route and lifespan look up publish /
+      redis_listener by name when they run -> they find the fakes.
+    - with TestClient(...) runs the lifespan (startup + shutdown); without
+      "with" it doesn't.
+    - The WebSocket test API: a real WebSocket to the app in memory, no
+      server, no network:
+        with client.websocket_connect(f"/ws?token={token}") as ws:
+            assert ws.receive_text() == "Connected to server A"
+            assert ws.receive_text() == "alice joined the chat (server A)"
+            ws.send_text("hi")
+            assert ws.receive_text() == "You wrote: hi"
+            assert ws.receive_text() == "alice says: hi (via server A)"
+    - Rejected connection:
+        with pytest.raises(WebSocketDisconnect) as exc, client.websocket_connect("/ws"):
+            pass
+        assert exc.value.code == 1008                 # WS_1008_POLICY_VIOLATION
+      In tests the code is 1008 (the one we pass to close()); a real browser
+      sees HTTP 403 and onclose 1006. Same rejection, different layer.
+    - ruff SIM117: two nested with -> one with, contexts separated by a comma.
+    - Two users in one test:
+        with client.websocket_connect(f"/ws?token={alice_token}") as alice:
+            alice.receive_text()                              # Connected to server A
+            alice.receive_text()                              # alice joined
+
+            with client.websocket_connect(f"/ws?token={bob_token}") as bob:
+                assert alice.receive_text() == "bob joined the chat (server A)"
+                bob.receive_text()                            # Connected to server A
+                bob.receive_text()                            # bob joined
+
+                bob.send_text("hi alice")
+                assert bob.receive_text() == "You wrote: hi alice"     # personal: only bob
+                assert alice.receive_text() == "bob says: hi alice (via server A)"
+
+            # bob's "with" ended -> his socket closed -> alice is told
+            assert alice.receive_text() == "bob left the chat (server A)"
+    - The 6 tests:
+        test_login_ok                     right password -> 200, token_type bearer
+        test_login_wrong_password         wrong password -> 401 + detail
+        test_ws_rejected_without_token    no token  -> WebSocketDisconnect, code 1008
+        test_ws_rejected_with_bad_token   bad token -> code 1008
+        test_ws_send_and_receive          connect, join, send hi, You wrote + says
+        test_ws_broadcast_to_other_user   bob's message reaches alice, You wrote only
+                                          to bob, bob leaves -> alice is told
+    - Ran once with the ws-redis container stopped: 6 passed -> the tests
+      don't need Redis. Redis started again after.
+    - Run:
+        cd C:\Users\scman\Documents\fastapi\websocket_chat
+        ..\fastapienv\Scripts\activate
+        pytest test_chat.py -v
+      -> 6 passed in 0.64s
+
+![pytest test_chat.py -v: 6 passed in 0.64s](screenshots/step5-pytest-6-passed.png)
+
+## Helpful resources
+
+    - FastAPI WebSockets:
+        https://fastapi.tiangolo.com/advanced/websockets/
+    - MDN, WebSocket API (browser side):
+        https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API
+    - FastAPI lifespan events:
+        https://fastapi.tiangolo.com/advanced/events/
+    - Redis Pub/Sub:
+        https://redis.io/docs/latest/develop/interact/pubsub/
+    - redis-py asyncio:
+        https://redis.readthedocs.io/en/stable/examples/asyncio_examples.html
+    - FastAPI, testing WebSockets:
+        https://fastapi.tiangolo.com/advanced/testing-websockets/
