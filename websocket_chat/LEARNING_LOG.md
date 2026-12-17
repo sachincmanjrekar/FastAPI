@@ -570,6 +570,134 @@
 
 ![Fixed: bob paused his heartbeat, the server reaped him, alice sees "bob left" and stays connected](screenshots/step6a-bob-reaped-alice-sees-left.png)
 
+## Step 6b: Reconnect + replay missed messages (Redis Streams)
+
+    - Problem: after 6a a dropped client just shows "Closed". It should
+      come back by itself AND get what it missed. Pub/Sub can't help:
+      it is fire-and-forget, a message nobody is subscribed to is gone.
+    - Pub/Sub -> Redis Stream "chat:stream". A stream is an append-only
+      log; every entry gets an ID "<milliseconds>-<sequence>":
+        XADD   chat:stream MAXLEN ~ 1000 * text "..."   store + get an ID
+        XREAD  BLOCK 5000 STREAMS chat:stream <last_id> wait for new ones
+        XRANGE chat:stream (<last_id> +                 everything AFTER an ID
+      "(" = exclusive start. MAXLEN ~ = approximate trim (cheap), keeps
+      ~1000 entries so the stream doesn't grow forever.
+    - publish():
+        await redis_client.xadd(STREAM, {"text": text}, maxlen=STREAM_MAXLEN, approximate=True)
+    - redis_listener(): XREAD with NO consumer group -> every server reads
+      every message (fan-out, same as Pub/Sub). Starts at "$" (= from now
+      on), then continues from the last ID it read, so nothing is skipped
+      between two XREAD calls:
+        last_id = "$"
+        while True:
+            response = await redis_client.xread({STREAM: last_id}, block=5000)
+            for _stream, entries in response:
+                for entry_id, fields in entries:
+                    last_id = entry_id
+                    await manager.broadcast(chat(entry_id, fields["text"]))
+      (A consumer group would be the opposite: each message to ONE
+      consumer = a work queue, like a RabbitMQ queue with competing workers.)
+    - Wire format is JSON now, because chat messages carry an ID:
+        {"type": "chat", "id": "1797...-0", "text": "...", "replay": false}
+        {"type": "info", "text": "Connected to server A"}   only this tab, no ID
+        {"type": "pong"}
+    - The client keeps lastId (shown on the page). On reconnect:
+        ws://host/ws?token=...&last_id=1797484529889-0
+      The server validates it (regex ^\d+-\d+$); garbage -> no replay.
+    - The race: replay awaits (XRANGE, sends). Meanwhile a live broadcast
+      can arrive for the same socket:
+        - add the socket to live AFTER replay -> messages in between LOST
+        - add it BEFORE replay -> live msg 3 arrives before replayed 1, 2
+          -> out of order, and maybe twice
+      Fix: add it before, but mark it replaying; broadcast() puts its
+      messages in a buffer:
+        if connection.state.replaying:
+            connection.state.buffer.append(message)
+            continue
+      replay(): 1) send history from XRANGE, 2) flush the buffer, skipping
+      IDs replay already sent, 3) replaying = False. Between "buffer is
+      empty" and "replaying = False" there is no await -> on one event
+      loop nothing can run in between -> no gap, no duplicate, in order.
+    - Stream IDs compared as numbers, not strings ("10-0" > "9-0" is False
+      as text):
+        tuple(map(int, a.split("-"))) > tuple(map(int, b.split("-")))
+    - Browser: reconnect with exponential backoff + jitter:
+        delay = min(30 s, 1 s * 2^attempt) * random(0.5..1.0)
+      jitter: after a server restart 10,000 clients must not all retry in
+      the same millisecond (thundering herd). attempt resets in onopen,
+      give up after 10. No retry on 1008 (bad token) or when we chose to
+      leave. "Go offline / Go online" button to demo replay.
+    - Known limit: rejecting a token before accept() gives the browser
+      1006, not 1008, so an EXPIRED token looks like a network drop -> the
+      client retries 10 times for nothing. Real fix: refresh the token
+      before reconnecting, or accept then close with 4001.
+    - Tests: 11 passed in 1.20s. The fake stream is a Python list;
+      read_history is monkeypatched like publish. New:
+        test_reconnect_replays_missed_messages   bob offline, alice writes,
+                                                 bob back with last_id ->
+                                                 2 replayed (replay=True),
+                                                 then "bob joined" live
+        test_bad_last_id_is_ignored              last_id=garbage -> no crash
+        test_live_message_during_replay_...      the race: history 1, 2;
+                                                 live 2, 3 land mid-replay
+                                                 -> sent 1, 2, 3 exactly once
+    - Live check, real uvicorn + Redis:
+        bob goes OFFLINE, last_id=1797484529889-0
+        alice sends "msg 1 / msg 2 while bob away"
+        bob RECONNECTS with last_id=1797484529889-0
+          bob <- info  Connected to server A
+          bob <- chat  bob left the chat               replay=True
+          bob <- chat  alice says: msg 1 while bob away replay=True
+          bob <- chat  alice says: msg 2 while bob away replay=True
+          bob <- chat  bob joined the chat             replay=False (live)
+
+    - Browser test, first try: only "info" messages arrived (Connected,
+      You wrote), no "joined"/"says", last_id stayed "-". Checked Redis:
+        XLEN chat:stream -> 32, "hi mate" was there  -> XADD works
+        CLIENT LIST      -> no client running XREAD  -> listener dead
+      The worker had reloaded at 10:45:12 and its redis_listener task died
+      SILENTLY: an exception in a create_task() task is only printed when
+      the task is garbage-collected, and we keep it in the tasks list.
+      Same lesson as 6a, second time. Fix, the listener never dies:
+        while True:
+            try:
+                response = await redis_client.xread({STREAM: last_id}, block=5000)
+                ...
+            except Exception:
+                logger.exception("redis_listener failed, retrying in 1 s")
+                await asyncio.sleep(1)
+      logger = logging.getLogger("uvicorn.error") -> shows in the uvicorn
+      terminal. last_id is kept across retries -> nothing skipped once
+      Redis is back. CancelledError is not an Exception -> shutdown still
+      cancels it. After the reload: CLIENT LIST shows cmd=xread again.
+
+![Listener dead: bob only gets "info" messages, no chat, last_id stays -](screenshots/step6b-listener-dead-only-info.png)
+
+    - Second try: works. Bob Go offline -> alice "hi", "how are you" ->
+      bob Go online -> "(missed) bob left", "(missed) alice says: hi",
+      "(missed) alice says: how are you", then "bob joined" live. Both tabs
+      end on the same last_id 1797485015429-0.
+
+![Alice: live messages, last_id from the stream](screenshots/step6b-alice-live.png)
+
+![Bob: after Go online, the 3 missed messages are replayed, then live again](screenshots/step6b-bob-replayed-missed.png)
+
+    - Found while testing: alice's tab (hidden, we were looking at bob's)
+      left and rejoined EVERY 60 s. Stream timestamps:
+        10:55:01 alice left   10:55:03 alice joined
+        10:56:01 alice left   10:56:02 alice joined   ... every minute
+      Cause: browsers throttle JS timers in hidden tabs (down to about
+      once a minute). setInterval(heartbeat, 5000) ran once a minute ->
+      no pings, no pongs -> her own check closed with 4002 -> reconnect
+      + replay ("(missed) alice left") -> repeat. Design flaw: the CLIENT
+      timer drives the heartbeat. Fix (not done yet): reverse it like
+      Socket.IO v4 -- the server sends ping, the client answers in
+      onmessage (message events still reach hidden tabs).
+
+![Bob sees alice leave and rejoin every minute](screenshots/step6b-bob-sees-alice-loop.png)
+
+![Alice's tab: each minute Connected, (missed) alice left, alice joined -- replay working, heartbeat throttled](screenshots/step6b-alice-loop-replayed.png)
+
 ## Helpful resources
 
     - FastAPI WebSockets:
@@ -578,6 +706,8 @@
         https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API
     - FastAPI lifespan events:
         https://fastapi.tiangolo.com/advanced/events/
+    - Redis Streams:
+        https://redis.io/docs/latest/develop/data-types/streams/
     - Redis Pub/Sub:
         https://redis.io/docs/latest/develop/interact/pubsub/
     - redis-py asyncio:

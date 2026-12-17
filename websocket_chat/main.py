@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
+import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -14,7 +16,16 @@ from pydantic import BaseModel
 # Which server this is (A, B, ...) and where Redis is, from env vars
 SERVER_NAME = os.getenv("SERVER_NAME", "A")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
-CHANNEL = "chat"  # Every server publishes to and subscribes to this one channel
+
+# Step 6b: a Redis STREAM instead of Pub/Sub. Pub/Sub forgets a message once
+# it is delivered; a stream keeps it with an ID ("1734412345678-0"), so a
+# client that was offline can ask for everything after the last ID it saw.
+STREAM = "chat:stream"
+STREAM_MAXLEN = 1000     # keep roughly the last 1000 messages (approximate trim)
+REPLAY_LIMIT = 500       # at most this many missed messages per reconnect
+STREAM_ID = re.compile(r"^\d+-\d+$")
+
+logger = logging.getLogger("uvicorn.error")  # shows up in the uvicorn terminal
 
 redis_client = redis.from_url(REDIS_URL, decode_responses=True)  # bytes -> str
 
@@ -28,7 +39,8 @@ USERS = {"alice": "alice123", "bob": "bob123"}
 
 # Heartbeat: the browser sends PING every 5 s; the server answers PONG.
 # A client silent for HEARTBEAT_TIMEOUT seconds is treated as dead and closed.
-PING, PONG = "__ping__", "__pong__"
+PING = "__ping__"
+PONG = {"type": "pong"}
 HEARTBEAT_TIMEOUT = 15   # seconds of silence before the server drops a client
 REAPER_INTERVAL = 5      # how often the reaper looks for silent clients
 
@@ -54,6 +66,12 @@ def get_username_from_token(token: str | None) -> str | None:
     return payload.get("sub")
 
 
+def stream_id_after(a: str, b: str) -> bool:
+    # Stream IDs are "milliseconds-sequence"; compare them as numbers, not text
+    # ("10-0" > "9-0" is False as strings)
+    return tuple(map(int, a.split("-"))) > tuple(map(int, b.split("-")))
+
+
 # A tiny browser client so we can test without any extra tools.
 html = """
 <!DOCTYPE html>
@@ -66,16 +84,30 @@ html = """
     <button onclick="login()">Login</button>
     <button onclick="connect('bad-token')">Connect with a bad token</button>
     <button onclick="heartbeatOn = !heartbeatOn; this.textContent = heartbeatOn ? 'Pause heartbeat' : 'Resume heartbeat'">Pause heartbeat</button>
+    <button onclick="toggleOffline(this)">Go offline</button>
   </div>
   <p id="status"></p>
+  <p>last_id: <code id="lastid">-</code></p>
   <input id="msg" autocomplete="off"/>
   <button onclick="sendMsg()">Send</button>
   <ul id="messages"></ul>
   <script>
     let ws = null;
+    let token = null;
+    let lastId = null;        // ID of the last chat message we showed
+    let attempt = 0;          // reconnect attempt, for the backoff
+    let offline = false;      // the "Go offline" button: no reconnect while true
     let heartbeatOn = true;   // the "Pause heartbeat" button fakes a frozen client
     let lastPong = 0;
     let heartbeatTimer = null;
+
+    function setStatus(text) { document.getElementById("status").textContent = text; }
+
+    function show(text) {
+      const li = document.createElement("li");
+      li.textContent = text;
+      document.getElementById("messages").appendChild(li);
+    }
 
     // 1. Normal HTTP POST: username + password -> JWT
     async function login() {
@@ -88,41 +120,76 @@ html = """
         }),
       });
       if (!response.ok) {
-        document.getElementById("status").textContent = "Login failed: " + response.status;
+        setStatus("Login failed: " + response.status);
         return;
       }
       const data = await response.json();
       connect(data.access_token);
     }
 
-    // 2. Open the WebSocket with the token in the query string
-    //    (browsers can't set an Authorization header on a WebSocket)
-    function connect(token) {
-      ws = new WebSocket(`ws://${location.host}/ws?token=${token}`);
+    // 2. Open the WebSocket; on a REconnect also send the last ID we saw
+    function connect(newToken) {
+      token = newToken;
+      let url = `ws://${location.host}/ws?token=${token}`;
+      if (lastId) url += `&last_id=${lastId}`;
+      ws = new WebSocket(url);
+
       ws.onopen = () => {
-        document.getElementById("status").textContent = "Connected";
+        attempt = 0;                          // healthy again: reset the backoff
+        setStatus("Connected");
         lastPong = Date.now();
         heartbeatTimer = setInterval(heartbeat, 5000);
       };
+
       ws.onclose = (event) => {
         clearInterval(heartbeatTimer);
-        document.getElementById("status").textContent =
-          "Closed, code " + event.code + (event.reason ? " (" + event.reason + ")" : "");
-      };
-      ws.onmessage = (event) => {
-        if (event.data === "__pong__") {      // heartbeat reply: not a chat message
-          lastPong = Date.now();
+        const why = "Closed, code " + event.code + (event.reason ? " (" + event.reason + ")" : "");
+        if (event.code === 1008 || offline) {  // bad token / we chose to leave: don't retry
+          setStatus(why);
           return;
         }
-        const li = document.createElement("li");
-        li.textContent = event.data;
-        document.getElementById("messages").appendChild(li);
+        scheduleReconnect(why);
+      };
+
+      ws.onmessage = (event) => {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "pong") {            // heartbeat reply: not shown
+          lastPong = Date.now();
+        } else if (msg.type === "chat") {
+          lastId = msg.id;                    // remember where we are in the stream
+          document.getElementById("lastid").textContent = lastId;
+          show((msg.replay ? "(missed) " : "") + msg.text);
+        } else {
+          show(msg.text);                     // "info": only for this tab
+        }
       };
     }
 
-    // 3. Heartbeat, both directions:
+    // 3. Reconnect with exponential backoff + jitter:
+    //    1 s, 2 s, 4 s, 8 s ... max 30 s, each times a random 0.5-1.0
+    //    (jitter: after a server restart, 10,000 clients must NOT all retry
+    //    in the same millisecond)
+    function scheduleReconnect(why) {
+      if (attempt >= 10) {
+        setStatus(why + " - gave up after 10 attempts");
+        return;
+      }
+      const delay = Math.min(30000, 1000 * 2 ** attempt) * (0.5 + Math.random() / 2);
+      attempt += 1;
+      setStatus(`${why} - reconnecting in ${(delay / 1000).toFixed(1)} s (attempt ${attempt})`);
+      setTimeout(() => connect(token), delay);
+    }
+
+    function toggleOffline(button) {
+      offline = !offline;
+      button.textContent = offline ? "Go online" : "Go offline";
+      if (offline) ws.close(1000, "went offline");
+      else connect(token);                    // comes back with last_id -> replay
+    }
+
+    // 4. Heartbeat, both directions:
     //    client -> server: "__ping__" proves to the server that we are alive
-    //    server -> client: no "__pong__" for 15 s means the server is gone
+    //    server -> client: no pong for 15 s means the server is gone
     function heartbeat() {
       // Paused = a frozen tab: it runs NO JavaScript, not even this check
       if (!heartbeatOn) return;
@@ -144,14 +211,25 @@ html = """
 """
 
 
+def chat(entry_id: str, text: str, replay: bool = False) -> dict:
+    return {"type": "chat", "id": entry_id, "text": text, "replay": replay}
+
+
+def info(text: str) -> dict:
+    return {"type": "info", "text": text}  # only for one tab, no ID, never replayed
+
+
 class ConnectionManager:
     # Keeps every open connection of THIS server process in memory
     def __init__(self):
         self.active_connections: list[WebSocket] = []
         self.last_seen: dict[WebSocket, float] = {}   # socket -> time of its last message
 
-    async def connect(self, websocket: WebSocket):
+    async def connect(self, websocket: WebSocket, replaying: bool = False):
         await websocket.accept()                   # complete the handshake
+        # While a socket replays history, live messages for it wait in a buffer
+        websocket.state.replaying = replaying
+        websocket.state.buffer = []
         self.active_connections.append(websocket)
         self.touch(websocket)
 
@@ -170,15 +248,18 @@ class ConnectionManager:
         now = time.monotonic()
         return [ws for ws, seen in self.last_seen.items() if now - seen > timeout]
 
-    async def send_personal_message(self, message: str, websocket: WebSocket):
-        await websocket.send_text(message)         # only to this one client
+    async def send_personal_message(self, message: dict, websocket: WebSocket):
+        await websocket.send_json(message)         # only to this one client
 
-    async def broadcast(self, message: str):
+    async def broadcast(self, message: dict):
         # Only the tabs connected to THIS server; list() = a copy, the list
         # can change while we await
         for connection in list(self.active_connections):
+            if connection.state.replaying:         # still catching up: send it later
+                connection.state.buffer.append(message)
+                continue
             try:
-                await connection.send_text(message)
+                await connection.send_json(message)
             except Exception:  # A dead socket must not stop the others
                 self.disconnect(connection)
 
@@ -186,18 +267,53 @@ class ConnectionManager:
 manager = ConnectionManager()  # One shared instance for the whole app
 
 
-async def publish(message: str):
-    # Instead of broadcasting directly: send to Redis -> every server gets it
-    await redis_client.publish(CHANNEL, message)
+async def publish(text: str):
+    # XADD stores the message in the stream and gives it an ID;
+    # MAXLEN ~ 1000 trims old ones so the stream doesn't grow forever
+    await redis_client.xadd(STREAM, {"text": text}, maxlen=STREAM_MAXLEN, approximate=True)
+
+
+async def read_history(after_id: str) -> list[tuple[str, dict]]:
+    # Everything strictly AFTER after_id: "(" makes the start exclusive
+    return await redis_client.xrange(STREAM, min=f"({after_id}", max="+", count=REPLAY_LIMIT)
 
 
 async def redis_listener():
-    # Runs in the background on every server: Redis -> local tabs
-    pubsub = redis_client.pubsub()
-    await pubsub.subscribe(CHANNEL)
-    async for message in pubsub.listen():
-        if message["type"] == "message":         # skip the "subscribe" confirmation
-            await manager.broadcast(message["data"])
+    # Runs in the background on every server: stream -> local tabs.
+    # No consumer group: EVERY server reads EVERY message (fan-out, like Pub/Sub)
+    last_id = "$"                                  # "$" = only messages from now on
+    while True:
+        try:
+            response = await redis_client.xread({STREAM: last_id}, block=5000)
+            for _stream, entries in response:
+                for entry_id, fields in entries:
+                    last_id = entry_id             # next XREAD continues from here
+                    await manager.broadcast(chat(entry_id, fields["text"]))
+        except Exception:
+            # A background task that dies is SILENT (nobody awaits it), so
+            # never let it die: log and retry. Redis down -> retry every 1 s;
+            # last_id is kept, so nothing is skipped once Redis is back.
+            # (CancelledError is not an Exception -> shutdown still works)
+            logger.exception("redis_listener failed, retrying in 1 s")
+            await asyncio.sleep(1)
+
+
+async def replay(websocket: WebSocket, last_id: str):
+    # 1. Send what the client missed, from the stream
+    sent_up_to = last_id
+    for entry_id, fields in await read_history(last_id):
+        await manager.send_personal_message(chat(entry_id, fields["text"], replay=True), websocket)
+        sent_up_to = entry_id
+    # 2. Live messages that arrived DURING step 1 were buffered; send the ones
+    #    replay didn't already cover (no gap, no duplicate)
+    while websocket.state.buffer:
+        message = websocket.state.buffer.pop(0)
+        if stream_id_after(message["id"], sent_up_to):
+            await manager.send_personal_message(message, websocket)
+            sent_up_to = message["id"]
+    # 3. Buffer empty and no await between the check and this line -> no
+    #    broadcast can slip in between: switch the socket to live
+    websocket.state.replaying = False
 
 
 async def heartbeat_reaper():
@@ -214,7 +330,7 @@ async def heartbeat_reaper():
 @asynccontextmanager
 async def lifespan(_app: FastAPI):  # FastAPI passes the app; not needed here
     tasks = [
-        asyncio.create_task(redis_listener()),     # Redis -> local tabs
+        asyncio.create_task(redis_listener()),     # stream -> local tabs
         asyncio.create_task(heartbeat_reaper()),   # drop silent clients
     ]
     yield                                          # the app runs here
@@ -241,15 +357,20 @@ async def login(body: LoginRequest):
 
 
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket, token: str | None = None):
+async def websocket_endpoint(websocket: WebSocket, token: str | None = None, last_id: str | None = None):
     username = get_username_from_token(token)     # token comes from ?token=...
     if username is None:
         # Reject BEFORE accept(): the handshake fails, no connection is opened
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    await manager.connect(websocket)
-    await manager.send_personal_message(f"Connected to server {SERVER_NAME}", websocket)
+    if last_id is not None and not STREAM_ID.match(last_id):
+        last_id = None                             # garbage from the client: no replay
+
+    await manager.connect(websocket, replaying=last_id is not None)
+    await manager.send_personal_message(info(f"Connected to server {SERVER_NAME}"), websocket)
+    if last_id is not None:
+        await replay(websocket, last_id)           # catch up, then go live
     await publish(f"{username} joined the chat (server {SERVER_NAME})")
     try:
         while True:                                # connection stays open
@@ -258,7 +379,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str | None = None):
             if data == PING:
                 await manager.send_personal_message(PONG, websocket)
                 continue                           # a heartbeat is not a chat message
-            await manager.send_personal_message(f"You wrote: {data}", websocket)
+            await manager.send_personal_message(info(f"You wrote: {data}"), websocket)
             await publish(f"{username} says: {data} (via server {SERVER_NAME})")
     except WebSocketDisconnect as exc:             # tab closed / refreshed / reaped
         print(f"{username} disconnected, code {exc.code}")
