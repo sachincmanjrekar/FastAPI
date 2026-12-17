@@ -698,6 +698,81 @@
 
 ![Alice's tab: each minute Connected, (missed) alice left, alice joined -- replay working, heartbeat throttled](screenshots/step6b-alice-loop-replayed.png)
 
+## Step 6c: Draining and capacity (explained, not coded)
+
+    Part 1: Draining = deploy without dropping users
+    - HTTP requests last milliseconds -> wait for them. A WebSocket lasts
+      HOURS -> can't wait. Every deploy WILL cut connections; the goal is
+      to cut them gracefully.
+    - Rolling deploy, step by step:
+        1. Orchestrator (Kubernetes / ECS) sends SIGTERM to the old server
+        2. Server fails its readiness check -> LB stops sending NEW connections
+        3. Wait a few seconds -> the LB has noticed (deregistration delay)
+        4. Close existing sockets with 1012 "service restart", spread over
+           time, not all at once
+        5. Clients reconnect (backoff + jitter) -> LB sends them to a
+           healthy server
+        6. They reconnect with last_id -> replay fills the gap, nothing lost
+        7. Old server exits within the grace period
+           (e.g. terminationGracePeriodSeconds)
+    - What our code already has:
+        client reconnects by itself    6b scheduleReconnect (not after 1008)
+        no thundering herd             jitter * (0.5 + random/2)
+        no lost messages               Redis stream + last_id replay
+        no state lost with the server  sockets local, messages/history in Redis
+    - What's missing, about 4 lines in lifespan after yield:
+        for ws in list(manager.active_connections):
+            await ws.close(code=1012, reason="server restarting")
+            await asyncio.sleep(0.01)      # spread the closes out
+      plus uvicorn --timeout-graceful-shutdown 30.
+    - Close codes:
+        1000 normal              1001 going away (tab closed / server down)
+        1012 service restart     1006 abnormal, no close frame
+        1008 policy violation -> don't retry
+    - Catch: after a rolling deploy, NEW servers are empty and OLD ones
+      full; long-lived connections don't rebalance by themselves. Fix: now
+      and then ask a random share of clients on busy servers to reconnect.
+
+    Part 2: Capacity = how many connections one server holds
+    - Cost of one open connection:
+        memory   socket buffers + handler coroutine, ~tens of KB
+                 (+ our buffer / last_seen entries)
+        an fd    Linux default ulimit -n is often 1024 -> the first wall;
+                 raise it (e.g. 100k)
+        CPU      mostly broadcast: M messages/s to N users = M x N sends.
+                 That limits a busy chat, not idle connections.
+    - The event loop is single-threaded: 1 process ~ 1 core. 8 cores ->
+      8 workers (uvicorn --workers 8 / gunicorn + uvicorn workers). Each
+      worker has its OWN ConnectionManager -> even on ONE machine you need
+      Redis fan-out between workers. Same reason as two servers.
+    - Rough numbers (always load test, e.g. k6 / locust): a Python asyncio
+      process holds thousands to tens of thousands of mostly idle
+      connections; busy rooms with heavy broadcast far fewer.
+    - Slow clients (backpressure): a phone on 2G can't keep up -> unsent
+      messages pile up in memory. Fix: bounded queue per connection; full
+      -> drop that client (it reconnects + replays). One slow client must
+      never eat the server's memory.
+    - Load balancer:
+        least-connections, not round-robin (connections are long-lived)
+        sticky sessions: a WebSocket is one TCP connection -> already
+          stuck to one server; only needed for fallbacks like Socket.IO
+          long-polling (several HTTP requests must hit the same server)
+        LB idle timeout (often 60 s) > heartbeat interval (ties to 6a)
+
+    "How would you scale this to 1 million users?"
+        1. Stateless WebSocket servers behind an LB, ~20-50k connections
+           each -> dozens of servers, scale horizontally
+        2. Shared state outside the servers: Redis stream / Kafka for
+           messages, presence + history in Redis / a DB
+        3. Per-room channels: a server only gets messages for rooms its
+           users are in (not one global "chat" like ours)
+        4. Heartbeats clean up dead connections; reconnect with jitter +
+           replay handles deploys and failures
+        5. Graceful draining with 1012
+        6. Monitoring: open connections per server, messages/s, send
+           latency, consumer lag, reconnect rate (a reconnect spike =
+           something broke)
+
 ## Helpful resources
 
     - FastAPI WebSockets:
