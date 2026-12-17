@@ -6,9 +6,12 @@ from contextlib import asynccontextmanager
 
 import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 CACHE_TTL_SECONDS = 60  # A cached product lives 60 s, then Redis deletes it
+# Step 2: the second delete must come AFTER the slowest possible DB read (1 s)
+DOUBLE_DELETE_DELAY = 1.5
 
 redis_client = redis.from_url(REDIS_URL, decode_responses=True)  # bytes -> str
 
@@ -21,8 +24,31 @@ PRODUCTS = {
 
 
 async def get_product_from_db(product_id: int) -> dict | None:
+    # A real query reads the row at ONE moment and the result arrives later.
+    # So: copy the row NOW, then wait. (Step 2's race depends on this.)
+    row = PRODUCTS.get(product_id)
+    result = dict(row) if row else None
     await asyncio.sleep(1)  # Simulate a slow query (await: other requests still run)
-    return PRODUCTS.get(product_id)
+    return result
+
+
+async def update_product_in_db(product_id: int, price: int):
+    await asyncio.sleep(0.1)  # a write takes a little time too
+    PRODUCTS[product_id] = {**PRODUCTS[product_id], "price": price}
+
+
+def cache_key(product_id: int) -> str:
+    return f"product:{product_id}"
+
+
+# asyncio keeps only a WEAK reference to tasks: a task nobody holds can be
+# garbage-collected before it finishes. Keep them here until they're done.
+background_tasks: set[asyncio.Task] = set()
+
+
+async def delete_later(key: str, delay: float):
+    await asyncio.sleep(delay)
+    await redis_client.delete(key)
 
 
 @asynccontextmanager
@@ -52,7 +78,7 @@ async def get_product_nocache(product_id: int):
 async def get_product(product_id: int):
     # Cache-aside: 1) look in Redis  2) on a miss, read the DB  3) store it in Redis
     start = time.perf_counter()
-    key = f"product:{product_id}"
+    key = cache_key(product_id)
 
     cached = await redis_client.get(key)              # 1) look in the cache
     if cached is not None:                            # HIT
@@ -72,3 +98,29 @@ async def get_product(product_id: int):
         "ttl_seconds_left": await redis_client.ttl(key),  # Seconds until Redis deletes the key
     }
 
+
+class PriceUpdate(BaseModel):
+    price: int
+
+
+@app.put("/products/{product_id}")
+async def update_product(product_id: int, body: PriceUpdate, invalidate: str = "delete"):
+    # invalidate = "none" | "delete" | "double", to compare the three
+    if product_id not in PRODUCTS:
+        raise HTTPException(status_code=404, detail="Product not found")
+    key = cache_key(product_id)
+
+    await update_product_in_db(product_id, body.price)   # 1) the DB first (source of truth)
+
+    if invalidate in ("delete", "double"):
+        # 2) DELETE the key, don't SET the new value: the next read reloads it
+        #    from the DB. (Two writers SETting at once can leave the older one.)
+        await redis_client.delete(key)
+    if invalidate == "double":
+        # 3) Delete AGAIN later: removes an old value that a slow reader put
+        #    back after our first delete (the race). Don't make the user wait.
+        task = asyncio.create_task(delete_later(key, DOUBLE_DELETE_DELAY))
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+
+    return {"product": PRODUCTS[product_id], "invalidate": invalidate}

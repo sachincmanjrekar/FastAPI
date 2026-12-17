@@ -41,3 +41,72 @@
 ![1st call: MISS, from the DB, 1030.7 ms, TTL 60](screenshots/step1-miss-db-1030ms.png)
 
 ![2nd call 32 s later: HIT, from Redis, 1 ms, TTL 29](screenshots/step1-hit-cache-1ms.png)
+
+## Step 2: Invalidation + the race
+
+    - Problem: price changes in the DB, the cache still has the old one
+      -> users see the wrong price until the TTL runs out.
+    - New: PUT /products/{id} {"price": ...}?invalidate=none|delete|double
+      (three modes to compare them). Writes the DB FIRST (source of
+      truth), then deals with the cache.
+    - Why DELETE the key and not SET the new value? Two writers at the
+      same time: SETs can land in the other order -> the older value
+      wins. DELETE can't be "out of order": the next read loads the
+      latest from the DB.
+    - get_product_from_db now copies the row BEFORE the 1 s wait: a real
+      query reads the row at one moment, the result arrives later.
+    - Results (real server on 8766 + Redis):
+        A) no invalidation:  PUT 80000 -> GET says 75000 from cache,
+                             stale for 60 more seconds
+        B) delete:           PUT 81000 -> GET 81000 from db (1013 ms),
+                             then cache (1.5 ms)
+        C) THE RACE, single delete:
+             t=0.0 reader misses, reads the DB (old price 81000)
+             t=0.4 writer: DB = 82000, cache deleted
+             t=1.0 reader stores the OLD 81000 in the cache
+             -> GET right after: 81000 from cache; 2 s later: still 81000
+                (stale until the TTL, 60 s)
+        D) same race, DOUBLE delete:
+             right after: 82000 (stale), 2 s later: 83000 from db -> fixed
+    - The race, in one line: a slow reader that read BEFORE the update
+      writes AFTER the delete.
+    - Delayed double delete: delete now, and again after the slowest
+      possible read (DOUBLE_DELETE_DELAY = 1.5 > 1 s). Done in a
+      background task so the user doesn't wait:
+        task = asyncio.create_task(delete_later(key, DOUBLE_DELETE_DELAY))
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+      asyncio keeps only a WEAK reference to a task -> one nobody holds
+      can be garbage-collected before it finishes. Hence the set.
+    - Still a window: stale for up to 1.5 s (D showed it). Other fixes:
+        TTL                  always: the safety net, bounds every bug
+        versioning           store a version with the value; never let
+                             an older version overwrite a newer one
+        CDC                  delete the key from the DB's change log
+                             (Debezium / outbox) after the commit:
+                             works even when another service writes the DB
+        lease (Facebook      a miss gets a token; the write-back is
+         memcache paper)     refused if the key was deleted meanwhile
+    - Other patterns, to compare:
+        cache-aside     app reads cache, fills on miss (ours). Most common.
+        write-through   app writes cache + DB together; reads always hit
+                        but writes are slower; cache holds unread data
+        write-behind    write the cache, DB later (async). Fast, but data
+                        can be lost if the cache dies
+    - Browser check in /docs:
+        1st try: GET, PUT 90000 (none), GET -> got 90000 from db. The last
+          GET came 74 s after the first one -> the key had already expired
+          (TTL 60) -> fresh DB read. The TTL safety net, by accident.
+        2nd try, all within 60 s:
+          PUT 90000 invalidate=none   (06:35:09 GMT) DB = 90000
+          GET  -> price 75000, source=cache, ttl 22  -> STALE
+          PUT 90000 invalidate=delete (06:35:52 GMT) key deleted
+          GET  -> price 90000, source=db, 1004.6 ms, ttl 60 -> FRESH
+
+![PUT 90000 with invalidate=none: the DB changes, the cache doesn't](screenshots/step2-put-none-90000.png)
+
+![GET right after: 75000 from the cache, stale (DB says 90000)](screenshots/step2-get-stale-75000-from-cache.png)
+
+![PUT 90000 with invalidate=delete: the key is deleted](screenshots/step2-put-delete-90000.png)
+
+![GET after the delete: 90000 from the DB, fresh, cached again with TTL 60](screenshots/step2-get-fresh-90000-from-db.png)
