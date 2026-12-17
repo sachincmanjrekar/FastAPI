@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import time
+import uuid
 from contextlib import asynccontextmanager
 
 import redis.asyncio as redis
@@ -12,6 +13,10 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 CACHE_TTL_SECONDS = 60  # A cached product lives 60 s, then Redis deletes it
 # Step 2: the second delete must come AFTER the slowest possible DB read (1 s)
 DOUBLE_DELETE_DELAY = 1.5
+# Step 3: stampede protection
+LOCK_TTL_SECONDS = 5     # the lock frees itself even if its holder crashes
+LOCK_WAIT_SECONDS = 3    # a waiter gives up after this and reads the DB itself
+LOCK_POLL_SECONDS = 0.05 # how often a waiter re-checks the cache
 
 redis_client = redis.from_url(REDIS_URL, decode_responses=True)  # bytes -> str
 
@@ -23,7 +28,12 @@ PRODUCTS = {
 }
 
 
+db_reads = 0  # Step 3: how many times we hit the DB (shown by GET /stats)
+
+
 async def get_product_from_db(product_id: int) -> dict | None:
+    global db_reads
+    db_reads += 1
     # A real query reads the row at ONE moment and the result arrives later.
     # So: copy the row NOW, then wait. (Step 2's race depends on this.)
     row = PRODUCTS.get(product_id)
@@ -124,3 +134,66 @@ async def update_product(product_id: int, body: PriceUpdate, invalidate: str = "
         task.add_done_callback(background_tasks.discard)
 
     return {"product": PRODUCTS[product_id], "invalidate": invalidate}
+
+
+# ---------- Step 3: stampede protection ----------
+
+# Delete the lock ONLY if it is still ours. GET + DEL as two commands would
+# race (the lock could expire and be taken by someone else in between), so
+# both run inside Redis as one Lua script = atomic.
+RELEASE_LOCK = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+end
+return 0
+"""
+
+
+@app.get("/products/{product_id}/safe")
+async def get_product_safe(product_id: int):
+    # Cache-aside + a lock: on a miss, only ONE request reloads from the DB;
+    # the others wait a little and re-check the cache
+    start = time.perf_counter()
+    key = cache_key(product_id)
+    lock_key = f"lock:{key}"
+    token = str(uuid.uuid4())                     # proves the lock is mine
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+
+    while True:
+        cached = await redis_client.get(key)
+        if cached is not None:                    # HIT (maybe filled by the lock holder)
+            return {"product": json.loads(cached), "source": "cache", "time_ms": elapsed_ms(start)}
+
+        # SET NX = only if the key does Not eXist -> exactly one request wins
+        if await redis_client.set(lock_key, token, nx=True, ex=LOCK_TTL_SECONDS):
+            try:
+                # Double-check: the previous holder may have filled the cache
+                # between our GET and our SET NX
+                cached = await redis_client.get(key)
+                if cached is not None:
+                    return {"product": json.loads(cached), "source": "cache", "time_ms": elapsed_ms(start)}
+                product = await get_product_from_db(product_id)
+                if product is None:
+                    raise HTTPException(status_code=404, detail="Product not found")
+                await redis_client.set(key, json.dumps(product), ex=CACHE_TTL_SECONDS)
+                return {"product": product, "source": "db", "time_ms": elapsed_ms(start)}
+            finally:
+                await redis_client.eval(RELEASE_LOCK, 1, lock_key, token)
+
+        if time.monotonic() > deadline:
+            # Holder is too slow or died: don't hang the user, read the DB
+            product = await get_product_from_db(product_id)
+            if product is None:
+                raise HTTPException(status_code=404, detail="Product not found")
+            return {"product": product, "source": "db (lock wait timed out)", "time_ms": elapsed_ms(start)}
+
+        await asyncio.sleep(LOCK_POLL_SECONDS)    # someone else is loading: wait
+
+
+@app.get("/stats")
+async def stats(reset: bool = False):
+    global db_reads
+    reads = db_reads
+    if reset:
+        db_reads = 0
+    return {"db_reads": reads}

@@ -110,3 +110,47 @@
 ![PUT 90000 with invalidate=delete: the key is deleted](screenshots/step2-put-delete-90000.png)
 
 ![GET after the delete: 90000 from the DB, fresh, cached again with TTL 60](screenshots/step2-get-fresh-90000-from-db.png)
+
+## Step 3: Stampede (thundering herd) + a Redis lock
+
+    - Problem: a POPULAR key expires. 100 requests arrive in the same
+      moment, all MISS, all go to the DB -> 100 identical slow queries at
+      once. On a real site: the DB falls over exactly when traffic peaks.
+    - Counter: db_reads += 1 in get_product_from_db; GET /stats shows it
+      (?reset=true sets it back to 0).
+    - New endpoint GET /products/{id}/safe = cache-aside + a lock:
+        loop:
+          GET key -> HIT? return it
+          SET lock:product:1 <my token> NX EX 5   (NX = only if Not eXists)
+            won  -> double-check the cache, read DB, SET cache, release lock
+            lost -> someone else is loading: sleep 50 ms, check again
+          waited > 3 s -> give up waiting, read the DB myself
+    - Why each detail:
+        NX              exactly ONE request wins the lock (atomic in Redis)
+        EX 5            the lock frees itself if its holder crashes
+                        (no lock held forever)
+        token (uuid4)   release only MY lock: if I was slow and my lock
+                        expired, someone else holds it now; deleting it
+                        would let a 3rd loader in
+        Lua script      "if get == my token then del": GET + DEL as two
+                        commands would race; inside Redis it's atomic
+        double-check    the previous holder may have filled the cache
+                        between my GET and my SET NX
+        3 s deadline    never hang a user because a holder died
+    - Result, real server on 8766 + Redis, key deleted, 100 requests at once:
+        /products/1        DB reads: 100   sources: db 100
+        /products/1/safe   DB reads: 1     sources: db 1, cache 99
+      All 200 OK, no lock left behind (EXISTS lock:product:1 -> 0).
+    - Trade-off: waiters poll Redis every 50 ms (extra Redis traffic) and
+      wait for the holder's DB read. Latency for a few, but the DB gets 1
+      query instead of 100.
+    - Other stampede fixes, to know:
+        TTL jitter        ex=60 + random(0..10): keys cached together don't
+                          all expire together
+        early refresh     refresh a hot key BEFORE it expires (e.g. when
+                          TTL < 10 s, or probabilistic "XFetch")
+        stale-while-      serve the old value, refresh in the background
+         revalidate       (users never wait; data a bit stale)
+        single-flight     in-process: one asyncio Future per key, other
+                          requests await it. No Redis needed, but per
+                          process: 4 workers = 4 DB reads, the lock = 1
