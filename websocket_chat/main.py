@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
@@ -24,6 +25,12 @@ TOKEN_MINUTES = 30
 
 # Demo users; a real app keeps them in the DB with bcrypt hashes (like TodoApp)
 USERS = {"alice": "alice123", "bob": "bob123"}
+
+# Heartbeat: the browser sends PING every 5 s; the server answers PONG.
+# A client silent for HEARTBEAT_TIMEOUT seconds is treated as dead and closed.
+PING, PONG = "__ping__", "__pong__"
+HEARTBEAT_TIMEOUT = 15   # seconds of silence before the server drops a client
+REAPER_INTERVAL = 5      # how often the reaper looks for silent clients
 
 
 class LoginRequest(BaseModel):
@@ -58,6 +65,7 @@ html = """
     <input id="password" type="password" placeholder="password"/>
     <button onclick="login()">Login</button>
     <button onclick="connect('bad-token')">Connect with a bad token</button>
+    <button onclick="heartbeatOn = !heartbeatOn; this.textContent = heartbeatOn ? 'Pause heartbeat' : 'Resume heartbeat'">Pause heartbeat</button>
   </div>
   <p id="status"></p>
   <input id="msg" autocomplete="off"/>
@@ -65,6 +73,9 @@ html = """
   <ul id="messages"></ul>
   <script>
     let ws = null;
+    let heartbeatOn = true;   // the "Pause heartbeat" button fakes a frozen client
+    let lastPong = 0;
+    let heartbeatTimer = null;
 
     // 1. Normal HTTP POST: username + password -> JWT
     async function login() {
@@ -90,15 +101,36 @@ html = """
       ws = new WebSocket(`ws://${location.host}/ws?token=${token}`);
       ws.onopen = () => {
         document.getElementById("status").textContent = "Connected";
+        lastPong = Date.now();
+        heartbeatTimer = setInterval(heartbeat, 5000);
       };
       ws.onclose = (event) => {
-        document.getElementById("status").textContent = "Closed, code " + event.code;
+        clearInterval(heartbeatTimer);
+        document.getElementById("status").textContent =
+          "Closed, code " + event.code + (event.reason ? " (" + event.reason + ")" : "");
       };
       ws.onmessage = (event) => {
+        if (event.data === "__pong__") {      // heartbeat reply: not a chat message
+          lastPong = Date.now();
+          return;
+        }
         const li = document.createElement("li");
         li.textContent = event.data;
         document.getElementById("messages").appendChild(li);
       };
+    }
+
+    // 3. Heartbeat, both directions:
+    //    client -> server: "__ping__" proves to the server that we are alive
+    //    server -> client: no "__pong__" for 15 s means the server is gone
+    function heartbeat() {
+      // Paused = a frozen tab: it runs NO JavaScript, not even this check
+      if (!heartbeatOn) return;
+      if (Date.now() - lastPong > 15000) {
+        ws.close(4002, "no pong from server");
+        return;
+      }
+      ws.send("__ping__");
     }
 
     function sendMsg() {
@@ -116,13 +148,27 @@ class ConnectionManager:
     # Keeps every open connection of THIS server process in memory
     def __init__(self):
         self.active_connections: list[WebSocket] = []
+        self.last_seen: dict[WebSocket, float] = {}   # socket -> time of its last message
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()                   # complete the handshake
         self.active_connections.append(websocket)
+        self.touch(websocket)
+
+    def touch(self, websocket: WebSocket):
+        # monotonic(): a clock that never jumps back (NTP, DST), right for durations
+        self.last_seen[websocket] = time.monotonic()
 
     def disconnect(self, websocket: WebSocket):
-        self.active_connections.remove(websocket)
+        # Safe to call twice: broadcast(), the reaper and the route can all
+        # clean up the same socket; list.remove() would raise ValueError
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+        self.last_seen.pop(websocket, None)
+
+    def silent_connections(self, timeout: float) -> list[WebSocket]:
+        now = time.monotonic()
+        return [ws for ws, seen in self.last_seen.items() if now - seen > timeout]
 
     async def send_personal_message(self, message: str, websocket: WebSocket):
         await websocket.send_text(message)         # only to this one client
@@ -154,13 +200,28 @@ async def redis_listener():
             await manager.broadcast(message["data"])
 
 
+async def heartbeat_reaper():
+    # Runs in the background: closes clients that went silent (frozen tab,
+    # laptop lid closed, Wi-Fi dropped without a close frame)
+    while True:
+        await asyncio.sleep(REAPER_INTERVAL)
+        for websocket in manager.silent_connections(HEARTBEAT_TIMEOUT):
+            manager.disconnect(websocket)          # stop broadcasting to it right away
+            with contextlib.suppress(Exception):   # the socket may already be broken
+                await websocket.close(code=4000, reason="heartbeat timeout")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):  # FastAPI passes the app; not needed here
-    task = asyncio.create_task(redis_listener())  # start: subscribe to Redis
+    tasks = [
+        asyncio.create_task(redis_listener()),     # Redis -> local tabs
+        asyncio.create_task(heartbeat_reaper()),   # drop silent clients
+    ]
     yield                                          # the app runs here
-    task.cancel()                                  # stop: end the listener
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
+    for task in tasks:                             # stop: end the background tasks
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
     await redis_client.aclose()
 
 
@@ -193,8 +254,13 @@ async def websocket_endpoint(websocket: WebSocket, token: str | None = None):
     try:
         while True:                                # connection stays open
             data = await websocket.receive_text()
+            manager.touch(websocket)               # any message proves it is alive
+            if data == PING:
+                await manager.send_personal_message(PONG, websocket)
+                continue                           # a heartbeat is not a chat message
             await manager.send_personal_message(f"You wrote: {data}", websocket)
             await publish(f"{username} says: {data} (via server {SERVER_NAME})")
-    except WebSocketDisconnect:                    # tab closed / refreshed
+    except WebSocketDisconnect as exc:             # tab closed / refreshed / reaped
+        print(f"{username} disconnected, code {exc.code}")
         manager.disconnect(websocket)              # remove it BEFORE publishing
         await publish(f"{username} left the chat (server {SERVER_NAME})")

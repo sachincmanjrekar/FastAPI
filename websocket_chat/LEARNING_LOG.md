@@ -458,6 +458,118 @@
 
 ![pytest test_chat.py -v: 6 passed in 0.64s](screenshots/step5-pytest-6-passed.png)
 
+## Step 6a: Heartbeat + reaping dead connections
+
+    - Branch websocket-step6, created from main.
+    - Problem: a client can die WITHOUT sending a close frame (laptop lid
+      closed, Wi-Fi dropped, tab frozen). TCP doesn't notice for minutes;
+      the server keeps the socket, keeps broadcasting to it, nobody is told
+      "bob left". A load balancer / proxy may also cut an idle connection
+      (e.g. idle timeout 60 s) -> the browser sees a close it didn't expect.
+    - Fix: an application-level heartbeat, both directions:
+        browser -> "__ping__" every 5 s       proves the client is alive
+        server  -> "__pong__"                 proves the server is alive
+        server: no message for 15 s  -> close the socket, code 4000
+        browser: no pong for 15 s    -> close it itself, code 4002
+    - Settings (main.py):
+        PING, PONG = "__ping__", "__pong__"
+        HEARTBEAT_TIMEOUT = 15   # seconds of silence before the server drops a client
+        REAPER_INTERVAL = 5      # how often the reaper looks for silent clients
+    - ConnectionManager remembers when each socket last spoke:
+        self.last_seen: dict[WebSocket, float] = {}   # socket -> time of its last message
+
+        def touch(self, websocket: WebSocket):
+            # monotonic(): a clock that never jumps back (NTP, DST), right for durations
+            self.last_seen[websocket] = time.monotonic()
+
+        def silent_connections(self, timeout: float) -> list[WebSocket]:
+            now = time.monotonic()
+            return [ws for ws, seen in self.last_seen.items() if now - seen > timeout]
+    - disconnect() is now safe to call twice. Before, broadcast() could
+      remove a dead socket and then the route's except removed it again ->
+      list.remove() raised ValueError. Now three places can clean up the
+      same socket (broadcast, reaper, route):
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+        self.last_seen.pop(websocket, None)
+    - The route: ANY message touches last_seen; a ping gets a pong and is
+      not broadcast:
+        data = await websocket.receive_text()
+        manager.touch(websocket)               # any message proves it is alive
+        if data == PING:
+            await manager.send_personal_message(PONG, websocket)
+            continue                           # a heartbeat is not a chat message
+    - The reaper, a second background task next to the Redis listener:
+        async def heartbeat_reaper():
+            while True:
+                await asyncio.sleep(REAPER_INTERVAL)
+                for websocket in manager.silent_connections(HEARTBEAT_TIMEOUT):
+                    manager.disconnect(websocket)          # stop broadcasting to it right away
+                    with contextlib.suppress(Exception):   # the socket may already be broken
+                        await websocket.close(code=4000, reason="heartbeat timeout")
+      lifespan now starts and cancels a list of tasks [redis_listener,
+      heartbeat_reaper].
+    - Flow when bob goes silent:
+        reaper: bob silent > 15 s -> disconnect + close(4000)
+        bob's route: receive_text() raises WebSocketDisconnect(code=4000)
+        -> except: disconnect again (no-op) -> publish "bob left" -> Redis
+        -> every server -> alice sees "bob left the chat"
+      The route stays the ONE place that announces "left".
+    - Browser: setInterval(heartbeat, 5000) in onopen, clearInterval in
+      onclose; "__pong__" only updates lastPong, not shown in the list;
+      a "Pause heartbeat" button fakes a frozen client.
+    - Why our own ping when Uvicorn already pings? Uvicorn sends
+      protocol-level ping frames (ws_ping_interval=20, ws_ping_timeout=20
+      by default) and the browser answers them automatically. That keeps
+      the TCP link and proxies alive, but:
+        * browser JavaScript can't send or see ping frames -> the client
+          can't tell that the SERVER is gone; the app-level pong can
+        * it proves the TCP link, not that the tab's JS is still running
+    - Tests (8 passed in 0.99s): two new ones
+        test_ping_gets_pong_and_is_not_broadcast
+        test_silent_client_is_closed_by_reaper   HEARTBEAT_TIMEOUT=0.2,
+                                                 REAPER_INTERVAL=0.05 -> 0.24 s
+      Lesson: first try patched the timings INSIDE the test -> 5.65 s. The
+      fixture had already started the lifespan, so the reaper was already
+      in asyncio.sleep(5) with the old value. New fixture
+      fast_heartbeat_client patches BEFORE TestClient starts the app.
+    - Live check, real uvicorn on 8765 + Redis, two Python clients:
+        bob    t= 1.0s got: Connected to server A
+        bob    t=17.4s CLOSED code=4000 reason='heartbeat timeout'
+        alice  t=17.4s got: bob left the chat (server A)
+        alice  t=26.0s still open after 25 s of pinging
+      server log:
+        bob disconnected, code 4000
+        alice disconnected, code 1000
+      17.4 s = 15 s timeout + up to 5 s until the reaper's next round.
+    - Browser test, what went wrong (and what it taught):
+      1. Docker was not running -> Redis down. Bob logged in, got
+         "Connected to server A", then closed 1006. publish("bob joined")
+         raised redis ConnectionError -> the handler crashed -> socket
+         dropped without a close frame -> 1006. publish() is BEFORE the
+         try, so the socket was never cleaned up (the reaper would get it).
+      2. Started Docker; still no "joined" in either tab.
+         PUBSUB NUMSUB chat -> 0. redis_listener had died at startup when
+         Redis was down; nothing restarts it. Publishing works, nobody
+         listens -> messages lost. Fix here: restart uvicorn. Real fix:
+         retry loop with backoff around the listener + a health check.
+      3. Alice paused her heartbeat and got 4002 "no pong from server"
+         instead of 4000. Bug in my JS: pause stopped the pings, so pongs
+         stopped too, and the client's own pong check (20 s tick) beat the
+         server reaper (15-20 s). A frozen tab runs no JS at all, so pause
+         now skips the whole heartbeat():
+             if (!heartbeatOn) return;
+
+![Bug: alice paused the heartbeat and closed herself with 4002 before the reaper ran](screenshots/step6a-bug-alice-4002-no-pong.png)
+
+![Redis listener dead: bob is connected but no "joined" messages arrive](screenshots/step6a-redis-listener-dead-no-joined.png)
+
+    - After restarting uvicorn (listener back) + the JS fix: bob paused his
+      heartbeat -> reaped by the server -> alice sees "bob left the chat",
+      and alice stays Connected because her pings keep going.
+
+![Fixed: bob paused his heartbeat, the server reaped him, alice sees "bob left" and stays connected](screenshots/step6a-bob-reaped-alice-sees-left.png)
+
 ## Helpful resources
 
     - FastAPI WebSockets:

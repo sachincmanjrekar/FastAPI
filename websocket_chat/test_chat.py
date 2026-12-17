@@ -4,8 +4,7 @@ from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 
-@pytest.fixture
-def client(monkeypatch):
+def start_app(monkeypatch):
     # No Redis in tests: publish goes straight to this server's tabs,
     # and the Redis listener does nothing (like override_get_db in TodoApp)
     async def fake_publish(message: str):
@@ -20,6 +19,21 @@ def client(monkeypatch):
     with TestClient(main.app) as test_client:  # "with" runs the lifespan
         yield test_client
     main.manager.active_connections.clear()     # clean state for the next test
+    main.manager.last_seen.clear()
+
+
+@pytest.fixture
+def client(monkeypatch):
+    yield from start_app(monkeypatch)
+
+
+@pytest.fixture
+def fast_heartbeat_client(monkeypatch):
+    # Patch BEFORE the app starts: the reaper reads REAPER_INTERVAL when it
+    # goes to sleep, so patching inside the test would be too late
+    monkeypatch.setattr(main, "HEARTBEAT_TIMEOUT", 0.2)
+    monkeypatch.setattr(main, "REAPER_INTERVAL", 0.05)
+    yield from start_app(monkeypatch)
 
 
 def get_token(client, username, password):
@@ -87,3 +101,32 @@ def test_ws_broadcast_to_other_user(client):
 
         # bob's "with" ended -> his socket closed -> alice is told
         assert alice.receive_text() == "bob left the chat (server A)"
+
+
+# ---------- WebSocket: heartbeat ----------
+
+def test_ping_gets_pong_and_is_not_broadcast(client):
+    token = get_token(client, "alice", "alice123")
+    with client.websocket_connect(f"/ws?token={token}") as ws:
+        ws.receive_text()                                 # Connected to server A
+        ws.receive_text()                                 # alice joined
+
+        ws.send_text(main.PING)
+        assert ws.receive_text() == main.PONG             # only the pong, no "says"
+
+        ws.send_text("hi")                                # next message is the chat one
+        assert ws.receive_text() == "You wrote: hi"
+
+
+def test_silent_client_is_closed_by_reaper(fast_heartbeat_client):
+    client = fast_heartbeat_client
+    token = get_token(client, "alice", "alice123")
+    with client.websocket_connect(f"/ws?token={token}") as ws:
+        ws.receive_text()                                 # Connected to server A
+        ws.receive_text()                                 # alice joined
+        # Send nothing: the reaper should close us with 4000
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_text()
+    assert exc.value.code == 4000
+    assert exc.value.reason == "heartbeat timeout"
+    assert main.manager.active_connections == []
