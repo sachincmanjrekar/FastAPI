@@ -154,3 +154,67 @@
         single-flight     in-process: one asyncio Future per key, other
                           requests await it. No Redis needed, but per
                           process: 4 workers = 4 DB reads, the lock = 1
+
+## Step 4: Redis down -> fall back to the DB
+
+    - Problem: if Redis is down, redis_client.get() raises -> the endpoint
+      returns 500. The cache is an OPTIMISATION but became a single point
+      of failure.
+    - Fix 1, short timeouts on the client:
+        redis.from_url(REDIS_URL, decode_responses=True,
+                       socket_timeout=0.5, socket_connect_timeout=0.5)
+      Without them a HUNG Redis (not refusing, just not answering) makes
+      every request hang. With them: at most 0.5 s lost, then fall back.
+    - Fix 2, wrappers that never raise:
+        async def cache_get(key) -> tuple[str | None, bool]:
+            try:
+                return await redis_client.get(key), True
+            except RedisError as exc:
+                logger.warning("cache GET failed (%s), falling back to the DB", exc)
+                return None, False
+      cache_set the same. GET /products/{id} uses them: Redis down = a
+      miss, the DB answers, nothing is cached, source "db (cache down)".
+    - Result (real server on 8766; docker stop ws-redis / docker start):
+        Redis UP    /products/1       200 source=db                 1022 ms
+        Redis DOWN  /products/1       200 source=db (cache down)    1525 ms
+                                      (0.5 s connect timeout + 1 s DB)
+                    /products/1/safe  500 (not wrapped: the contrast)
+        Redis back  /products/1       200 source=cache, ttl 54
+      Log: WARNING cache GET failed (Timeout connecting to server)
+    - Surprise: after the restart the key was still there with its TTL.
+      docker stop sends SIGTERM -> Redis saves an RDB snapshot on shutdown
+      and loads it on start. (Never rely on it: a crash loses data since
+      the last snapshot. A cache must be rebuildable.)
+    - The danger this creates: Redis down -> EVERY request goes to the DB
+      -> the stampede of Step 3 for all keys at once. Protect the DB:
+        circuit breaker   after N failures stop calling Redis for 30 s
+                          (don't pay the 0.5 s timeout on every request),
+                          then try again ("half-open")
+        local cache       a small in-process LRU in front, catches the
+                          hottest keys while Redis is away
+        load shedding     rate-limit / return 503 early rather than let
+                          the DB fall over
+        monitoring        alert on cache hit ratio dropping, not only on
+                          Redis being down
+    - Not done: /safe (the lock needs Redis; with Redis down it should
+      skip the lock and read the DB, same wrappers).
+    - Browser check in /docs (port 8000):
+        07:20:28 Redis up     /products/1       200 db, 1009 ms, ttl 60
+        (docker stop ws-redis)
+        07:21:15 Redis down   /products/1       200 "db (cache down)", 1515 ms, ttl null
+        07:21:43 Redis down   /products/1/safe  500 Internal Server Error
+        (docker start ws-redis)
+        07:22:29 Redis back   /products/1       200 db, 1036 ms, ttl 60 (the old
+                                                key had expired at 07:21:28)
+                 Redis back   /products/1/safe  200 cache, 1.1 ms
+      The app reconnected to Redis by itself; no restart needed.
+
+![Redis up: from the DB, cached with TTL 60](screenshots/step4-redis-up-db.png)
+
+![Redis down: still 200, source "db (cache down)", 1515 ms, ttl null](screenshots/step4-redis-down-200-cache-down.png)
+
+![Redis down: /safe is not wrapped -> 500](screenshots/step4-redis-down-safe-500.png)
+
+![Redis back: cached again with TTL 60](screenshots/step4-redis-back-db-ttl60.png)
+
+![Redis back: /safe works again, from the cache](screenshots/step4-redis-back-safe-cache.png)

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import time
 import uuid
@@ -8,6 +9,7 @@ from contextlib import asynccontextmanager
 import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+from redis.exceptions import RedisError
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 CACHE_TTL_SECONDS = 60  # A cached product lives 60 s, then Redis deletes it
@@ -18,7 +20,15 @@ LOCK_TTL_SECONDS = 5     # the lock frees itself even if its holder crashes
 LOCK_WAIT_SECONDS = 3    # a waiter gives up after this and reads the DB itself
 LOCK_POLL_SECONDS = 0.05 # how often a waiter re-checks the cache
 
-redis_client = redis.from_url(REDIS_URL, decode_responses=True)  # bytes -> str
+# Step 4: short timeouts. Without them a hung Redis makes EVERY request hang;
+# with them a dead Redis costs at most 0.5 s, then we fall back to the DB.
+redis_client = redis.from_url(
+    REDIS_URL,
+    decode_responses=True,       # bytes -> str
+    socket_timeout=0.5,
+    socket_connect_timeout=0.5,
+)
+logger = logging.getLogger("uvicorn.error")  # shows up in the uvicorn terminal
 
 # Fake "database": a dict, and every read takes 1 second (a slow query)
 PRODUCTS = {
@@ -70,6 +80,23 @@ async def lifespan(_app: FastAPI):  # FastAPI passes the app; not needed here
 app = FastAPI(lifespan=lifespan)
 
 
+# Step 4: the cache is OPTIONAL. If Redis fails, log it and carry on as a
+# miss; the DB still answers. Never let the cache take the endpoint down.
+async def cache_get(key: str) -> tuple[str | None, bool]:
+    try:
+        return await redis_client.get(key), True
+    except RedisError as exc:
+        logger.warning("cache GET failed (%s), falling back to the DB", exc)
+        return None, False
+
+
+async def cache_set(key: str, value: str):
+    try:
+        await redis_client.set(key, value, ex=CACHE_TTL_SECONDS)
+    except RedisError as exc:
+        logger.warning("cache SET failed (%s), not cached", exc)
+
+
 def elapsed_ms(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 1)
 
@@ -90,7 +117,7 @@ async def get_product(product_id: int):
     start = time.perf_counter()
     key = cache_key(product_id)
 
-    cached = await redis_client.get(key)              # 1) look in the cache
+    cached, cache_up = await cache_get(key)           # 1) look in the cache
     if cached is not None:                            # HIT
         product = json.loads(cached)                  # str -> dict
         source = "cache"
@@ -98,14 +125,15 @@ async def get_product(product_id: int):
         product = await get_product_from_db(product_id)  # 2) slow DB read
         if product is None:
             raise HTTPException(status_code=404, detail="Product not found")
-        await redis_client.set(key, json.dumps(product), ex=CACHE_TTL_SECONDS)  # 3) store, with TTL
-        source = "db"
+        if cache_up:
+            await cache_set(key, json.dumps(product))     # 3) store, with TTL
+        source = "db" if cache_up else "db (cache down)"
 
     return {
         "product": product,
         "source": source,
         "time_ms": elapsed_ms(start),
-        "ttl_seconds_left": await redis_client.ttl(key),  # Seconds until Redis deletes the key
+        "ttl_seconds_left": await redis_client.ttl(key) if cache_up else None,  # Seconds until Redis deletes the key
     }
 
 
